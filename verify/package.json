@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@electric-sql/pglite-socket": "^0.3.4",
+    "prettier": "^3.10.3"
+  }
+}

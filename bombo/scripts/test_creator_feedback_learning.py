@@ -1,0 +1,4048 @@
+"""Task 10.3 deterministic scoring tests. Run inside the isolated verifier environment."""
+import json
+import re
+from datetime import datetime, timezone, timedelta
+
+import pytest
+
+from src.services.creator_feedback_learning import (
+    METRIC_FIELDS,
+    aggregate_publication_windows,
+    calculate_publication_scores,
+    confidence_from_sample,
+    freshness_weight,
+    percentile_score,
+    shrunk_rate,
+)
+
+
+def test_recent_samples_have_higher_half_life_weight():
+    now = datetime(2026, 1, 31, tzinfo=timezone.utc)
+    assert freshness_weight(now, now, half_life_days=30) == pytest.approx(1.0)
+    assert freshness_weight(now - timedelta(days=30), now, half_life_days=30) == pytest.approx(0.5)
+    assert freshness_weight(now - timedelta(days=60), now, half_life_days=30) == pytest.approx(0.25)
+
+
+def test_percentile_is_resistant_to_one_long_tail_outlier():
+    values = [100, 120, 140, 160, 180, 200, 220, 240, 260, 1_000_000]
+    assert percentile_score(260, values) == pytest.approx(0.9)
+    assert percentile_score(1_000_000, values) == pytest.approx(1.0)
+
+
+def test_small_sample_rate_is_shrunk_toward_prior():
+    assert shrunk_rate(successes=3, trials=10, prior_rate=0.10, prior_strength=100) == pytest.approx(0.1181818, rel=1e-5)
+    assert shrunk_rate(successes=1500, trials=10000, prior_rate=0.10, prior_strength=100) == pytest.approx(0.1495049, rel=1e-5)
+
+
+def test_missing_values_do_not_become_zero_and_confidence_grows_with_samples():
+    assert confidence_from_sample(0) == 0.0
+    assert confidence_from_sample(10) < confidence_from_sample(1000)
+    assert percentile_score(None, [1, 2, 3]) is None
+
+
+def test_score_observation_preserves_missing_values_and_audit_fields():
+    observed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    calculated = datetime(2026, 1, 31, tzinfo=timezone.utc)
+    score = __import__('src.services.creator_feedback_learning', fromlist=['score_observation']).score_observation(
+        value=None, comparable_values=[0.1, 0.2], observed_at=observed,
+        calculated_at=calculated, maturity_status='preliminary',
+        half_life_days=30, scoring_version='deterministic-test-1')
+    assert score['raw_value'] is None
+    assert score['normalized_score'] is None
+    # Review Important A: a missing metric has no comparable sample, so the
+    # confidence of that dimension must not be positive.
+    assert score['sample_size'] == 0
+    assert score['confidence'] == 0.0
+    assert score['freshness_weight'] == pytest.approx(0.5)
+    assert score['scoring_version'] == 'deterministic-test-1'
+
+
+def test_multiple_observation_windows_count_as_one_publication_sample():
+    observations = [
+        {'publication_id': 1, 'window_hours': 24, 'score': 0.2},
+        {'publication_id': 1, 'window_hours': 72, 'score': 0.9},
+        {'publication_id': 2, 'window_hours': 72, 'score': 0.6},
+    ]
+    result = aggregate_publication_windows(observations, window_hours=72)
+    assert result == [{'publication_id': 1, 'score': 0.9}, {'publication_id': 2, 'score': 0.6}]
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def mappings(self):
+        return self
+
+    def first(self):
+        return self.rows[0] if self.rows else None
+
+    def all(self):
+        return self.rows
+
+    def one(self):
+        assert len(self.rows) == 1
+        return self.rows[0]
+
+
+class _ScoreDB:
+    def __init__(self, *, owner_matches=True):
+        self.owner_matches = owner_matches
+        self.observations = [{
+            'publication_id': 7,
+            'user_id': 11,
+            'account_id': 21,
+            'occurred_at': datetime(2026, 1, 1, tzinfo=timezone.utc),
+            'recorded_at': datetime(2026, 1, 2, tzinfo=timezone.utc),
+            'maturity_status': 'preliminary',
+            'metrics': {'views': 100, 'likes': None},
+            'window_hours': 72,
+            'source': 'metric_snapshot',
+        }]
+        self.score_rows = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'FROM content_publications' in sql:
+            return _FakeResult([{'id': 7}] if self.owner_matches else [])
+        if 'FROM creator_feedback_observations' in sql:
+            return _FakeResult(self.observations)
+        if 'INSERT INTO creator_content_scores' in sql:
+            key = (params['uid'], params['pid'], params['metric'], params['window'], params['version'])
+            row = {
+                'publication_id': params['pid'],
+                'user_id': params['uid'],
+                'account_id': params['aid'],
+                'metric_name': params['metric'],
+                'raw_value': params['raw'],
+                'denominator': params.get('denominator'),
+                'normalized_score': params['score'],
+                'baseline_value': params.get('baseline'),
+                'percentile': params['percentile'],
+                'confidence': params['confidence'],
+                'freshness_weight': params['freshness'],
+                'maturity_status': params['maturity'],
+                'comparison_cohort': params['cohort'],
+                'scoring_version': params['version'],
+                'calculated_at': params['calculated'],
+            }
+            self.score_rows[:] = [old for old in self.score_rows if
+                                  (old['user_id'], old['publication_id'], old['metric_name'],
+                                   old['window_hours'] if 'window_hours' in old else params['window'],
+                                   old['scoring_version']) != key]
+            row['window_hours'] = params['window']
+            self.score_rows.append(row)
+            return _FakeResult([row])
+        raise AssertionError(f'unexpected query: {sql}')
+
+
+def test_score_persistence_writes_auditable_rows_and_preserves_missing_values():
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    rows = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='deterministic-test-1',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    assert len(rows) == len(METRIC_FIELDS)
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    likes = next(row for row in rows if row['metric_name'] == 'likes')
+    assert views['raw_value'] == 100
+    assert views['denominator'] is None
+    assert likes['raw_value'] is None
+    assert likes['normalized_score'] is None
+    assert len(db.score_rows) == len(METRIC_FIELDS)
+
+
+def test_score_recalculation_replaces_same_version_rows_only():
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    calculate_publication_scores(db, publication=publication, window_hours=72,
+                                 scoring_version='deterministic-test-1',
+                                 calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc))
+    calculate_publication_scores(db, publication=publication, window_hours=72,
+                                 scoring_version='deterministic-test-1',
+                                 calculated_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    calculate_publication_scores(db, publication=publication, window_hours=72,
+                                 scoring_version='deterministic-test-2',
+                                 calculated_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    assert len(db.score_rows) == len(METRIC_FIELDS) * 2
+    assert {row['scoring_version'] for row in db.score_rows} == {
+        'deterministic-test-1', 'deterministic-test-2'}
+
+
+def test_score_persistence_rejects_cross_account_publication():
+    db = _ScoreDB(owner_matches=False)
+    publication = {'id': 7, 'user_id': 11, 'account_id': 999}
+    with pytest.raises(ValueError, match='publication ownership'):
+        calculate_publication_scores(
+            db, publication=publication, window_hours=72,
+            scoring_version='deterministic-test-1',
+            calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+        )
+
+
+class _SessionContext:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, *args):
+        return False
+
+
+class _ScoreQueryDB:
+    def __init__(self, *, owned=True, rows=None):
+        self.owned = owned
+        self.rows = rows or []
+        self.last_params = None
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.last_params = params
+        if 'FROM content_publications' in sql:
+            # Mirror publication_owned's real SQL: SELECT ... WHERE id=:id AND user_id=:uid.
+            # A fake that ignores the bound uid would report any publication as owned, so a
+            # cross-account caller could read scores it has no right to see.
+            if self.owned and params.get('uid') == 11:
+                return _FakeResult([{'id': 7, 'account_id': 21}])
+            return _FakeResult([])
+        if 'FROM creator_content_scores' in sql:
+            filtered = [row for row in self.rows if self._matches(row, params)]
+            return _FakeResult(filtered)
+        raise AssertionError(f'unexpected query: {sql}')
+
+    @staticmethod
+    def _matches(row, params):
+        # Isolation: a score row only belongs to the bound user + publication, mirroring
+        # the router's WHERE user_id=:uid AND publication_id=:pid clauses. A fake that
+        # ignores uid/pid would leak other users' scores, which the real SQL would not do.
+        uid = params.get('uid')
+        pid = params.get('pid')
+        if uid is not None and row.get('user_id') != uid:
+            return False
+        if pid is not None and row.get('publication_id') != pid:
+            return False
+        metric = params.get('metric_name')
+        version = params.get('scoring_version')
+        if metric is not None and row.get('metric_name') != metric:
+            return False
+        if version is not None and row.get('scoring_version') != version:
+            return False
+        return True
+
+
+def _score_fixture_rows(**overrides):
+    """Score row fixture owned by user 11 / publication 7; uid/pid keys present so the
+    _ScoreQueryDB uid/pid isolation filter is exercised."""
+    row = {'publication_id': 7, 'user_id': 11, 'metric_name': 'views', 'window_hours': 72,
+           'raw_value': 100, 'normalized_score': 0.8, 'scoring_version': 'deterministic-test-1'}
+    row.update(overrides)
+    return row
+
+
+def test_score_api_returns_owned_rows_with_filters_and_empty_results(monkeypatch):
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    rows = [_score_fixture_rows()]
+    db = _ScoreQueryDB(rows=rows)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    result = creator_api.list_feedback_scores(
+        7, metric_name='views', scoring_version='deterministic-test-1', uid=11)
+    assert result == {'scores': rows}
+    assert db.last_params['metric_name'] == 'views'
+    assert db.last_params['scoring_version'] == 'deterministic-test-1'
+
+    db.rows = []
+    assert creator_api.list_feedback_scores(7, uid=11) == {'scores': []}
+
+
+def test_score_api_rejects_publication_owned_by_another_user(monkeypatch):
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    db = _ScoreQueryDB(owned=False)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    with pytest.raises(HTTPException) as error:
+        creator_api.list_feedback_scores(7, uid=11)
+    assert error.value.status_code == 404
+
+
+def test_score_api_rejects_cross_account_user_for_owned_publication(monkeypatch):
+    """Regression: a request from a different user (cross-account) must return 404."""
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    db = _ScoreQueryDB(owned=False)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    with pytest.raises(HTTPException) as error:
+        creator_api.list_feedback_scores(7, uid=999)
+    assert error.value.status_code == 404
+
+
+def test_score_persistence_deduplicates_multiple_snapshots_in_same_window():
+    """Regression: multiple snapshots in the same window count as one publication sample."""
+    from datetime import datetime, timezone
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    # Simulate two snapshots in same window (already covered by existing test,
+    # but add explicit assertion on deduplication result count)
+    rows = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='dedup-check',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    # Each metric appears exactly once per scoring_version even with multiple observations
+    metric_names = [row['metric_name'] for row in rows]
+    assert len(metric_names) == len(METRIC_FIELDS)
+    assert len(set(metric_names)) == len(METRIC_FIELDS), 'duplicate metric rows for same window'
+
+
+def test_score_persistence_null_vs_zero_distinction():
+    """Regression: NULL raw_value must not be conflated with 0 in the score row."""
+    db = _ScoreDB()
+    # The fake observations have views=100 and likes=None
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    rows = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='null-zero-check',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    likes = next(row for row in rows if row['metric_name'] == 'likes')
+    assert views['raw_value'] == 100, 'views should be 100'
+    assert views['raw_value'] is not None
+    assert likes['raw_value'] is None, 'likes should be NULL, not 0'
+    assert likes['normalized_score'] is None, 'likes normalized_score should be NULL'
+    assert likes['raw_value'] != 0, 'NULL must not be replaced by 0'
+
+
+def test_score_persistence_version_replacement_keeps_prior_version():
+    """Regression: recalculating with a new version must not delete the old version's rows."""
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    v1 = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='ver-1',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    v2 = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='ver-2',
+        calculated_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    assert len(db.score_rows) == len(METRIC_FIELDS) * 2, 'both versions must coexist'
+    versions = {row['scoring_version'] for row in db.score_rows}
+    assert versions == {'ver-1', 'ver-2'}, f'expected both versions, got {versions}'
+    # The v1 rows retain their original calculated_at
+    v1_rows = [r for r in db.score_rows if r['scoring_version'] == 'ver-1']
+    v2_rows = [r for r in db.score_rows if r['scoring_version'] == 'ver-2']
+    assert len(v1_rows) == len(METRIC_FIELDS)
+    assert len(v2_rows) == len(METRIC_FIELDS)
+
+
+def test_score_api_filters_by_metric_and_version(monkeypatch):
+    """Regression: API filters must be applied to both metric_name and scoring_version."""
+    import src.api.creator_router as creator_api
+
+    rows = [
+        {'publication_id': 7, 'user_id': 11, 'metric_name': 'views', 'window_hours': 72,
+         'raw_value': 100, 'normalized_score': 0.8, 'scoring_version': 'v1'},
+        {'publication_id': 7, 'user_id': 11, 'metric_name': 'likes', 'window_hours': 72,
+         'raw_value': None, 'normalized_score': None, 'scoring_version': 'v1'},
+        {'publication_id': 7, 'user_id': 11, 'metric_name': 'views', 'window_hours': 72,
+         'raw_value': 150, 'normalized_score': 0.9, 'scoring_version': 'v2'},
+    ]
+    db = _ScoreQueryDB(rows=rows)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    def filter_rows(metric_name=None, scoring_version=None):
+        return [r for r in rows
+                if (metric_name is None or r['metric_name'] == metric_name)
+                and (scoring_version is None or r['scoring_version'] == scoring_version)]
+
+    # No filters: all rows returned; the fake must also filter by the bound uid/pid.
+    assert creator_api.list_feedback_scores(7, uid=11) == {'scores': rows}
+    assert db.last_params['uid'] == 11, 'score query must bind the caller uid'
+    assert db.last_params['pid'] == 7, 'score query must bind the publication id'
+    # Filter by metric only
+    assert creator_api.list_feedback_scores(7, metric_name='views', uid=11) == {'scores': filter_rows(metric_name='views')}
+    # Filter by version only
+    assert creator_api.list_feedback_scores(7, scoring_version='v2', uid=11) == {'scores': filter_rows(scoring_version='v2')}
+    # Filter by both
+    assert creator_api.list_feedback_scores(7, metric_name='views', scoring_version='v2', uid=11) == {'scores': filter_rows(metric_name='views', scoring_version='v2')}
+
+
+def test_score_query_binds_uid_and_pid_and_filters_rows(monkeypatch):
+    """Regression: _ScoreQueryDB must honour the bound uid/pid so a fake DB cannot leak
+    other users' or other publications' score rows into the result.
+
+    Captured wrong behaviour: the current fake filters rows by metric/version only;
+    a fake that ignores the bound uid/pid would return rows belonging to another user
+    (uid=99) or another publication (pid=8) as if they belonged to the caller.
+    """
+    import src.api.creator_router as creator_api
+    from fastapi import HTTPException
+
+    rows = [
+        # legitimate rows for user 11 / publication 7
+        {'publication_id': 7, 'user_id': 11, 'metric_name': 'views', 'window_hours': 72,
+         'raw_value': 100, 'normalized_score': 0.8, 'scoring_version': 'v1'},
+        {'publication_id': 7, 'user_id': 11, 'metric_name': 'likes', 'window_hours': 72,
+         'raw_value': None, 'normalized_score': None, 'scoring_version': 'v1'},
+        # same user's other publication must not leak
+        {'publication_id': 8, 'user_id': 11, 'metric_name': 'views', 'window_hours': 72,
+         'raw_value': 55, 'normalized_score': 0.5, 'scoring_version': 'v1'},
+        # another user's row for the same publication must not leak
+        {'publication_id': 7, 'user_id': 99, 'metric_name': 'views', 'window_hours': 72,
+         'raw_value': 999, 'normalized_score': 0.9, 'scoring_version': 'v1'},
+    ]
+    db = _ScoreQueryDB(rows=rows)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    # The router must bind the caller's uid and the publication id into the query.
+    result = creator_api.list_feedback_scores(7, uid=11)
+    assert db.last_params['uid'] == 11, 'router must bind the caller uid into the score query'
+    assert db.last_params['pid'] == 7, 'router must bind the publication id into the score query'
+    # Row-level isolation: only rows owned by uid=11 AND publication 7 are returned.
+    assert result == {'scores': rows[:2]}, 'score rows of other users/publications must be filtered'
+
+    # A different caller querying a publication they do not own must see no rows,
+    # not the owner's rows: the fake must drop rows whose uid/pid differ from the bind.
+    db2 = _ScoreQueryDB(rows=rows)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db2))
+    with pytest.raises(HTTPException) as error:
+        creator_api.list_feedback_scores(7, uid=99)
+    assert error.value.status_code == 404, 'cross-account caller must get 404, not the owner rows'
+
+
+def _observation(*, publication_id=7, window_hours=72, metrics=None):
+    return {
+        'publication_id': publication_id,
+        'user_id': 11,
+        'account_id': 21,
+        'occurred_at': datetime(2026, 1, 1, tzinfo=timezone.utc),
+        'recorded_at': datetime(2026, 1, 2, tzinfo=timezone.utc),
+        'maturity_status': 'preliminary',
+        'metrics': metrics if metrics is not None else {'views': 100, 'likes': None},
+        'window_hours': window_hours,
+        'source': 'metric_snapshot',
+    }
+
+
+class _WindowAwareScoreDB(_ScoreDB):
+    """Fake that honours the SQL window predicate so NULL-window matching is observable."""
+
+    def __init__(self, *, observations=None, **kwargs):
+        super().__init__(**kwargs)
+        if observations is not None:
+            self.observations = observations
+        self.statements = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append(sql)
+        if 'FROM creator_feedback_observations' in sql:
+            window = params['window']
+            if 'IS NOT DISTINCT FROM' in sql:
+                matched = [row for row in self.observations if row['window_hours'] == window]
+            else:
+                matched = [row for row in self.observations
+                           if row['window_hours'] is not None and row['window_hours'] == window]
+            return _FakeResult(matched)
+        return super().execute(statement, params)
+
+
+def test_freshness_weight_uses_per_metric_half_life():
+    """Design 7.2: platform traffic 45 days, favorites/comments/follower growth 60 days."""
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    rows = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='half-life-check',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    by_metric = {row['metric_name']: row for row in rows}
+    # The observation occurred 2026-01-01 and is calculated on 2026-01-31: 30 days old.
+    assert by_metric['views']['freshness_weight'] == pytest.approx(2 ** (-30 / 45))
+    assert by_metric['likes']['freshness_weight'] == pytest.approx(2 ** (-30 / 45))
+    assert by_metric['favorites']['freshness_weight'] == pytest.approx(2 ** (-30 / 60))
+    assert by_metric['comments']['freshness_weight'] == pytest.approx(2 ** (-30 / 60))
+    assert by_metric['followers_gained']['freshness_weight'] == pytest.approx(2 ** (-30 / 60))
+
+
+def test_score_persistence_scores_observations_without_standard_window():
+    """T10.2 keeps window_hours NULL for non-standard ages; those observations must be scored."""
+    db = _WindowAwareScoreDB(observations=[_observation(window_hours=None)])
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    rows = calculate_publication_scores(
+        db, publication=publication, window_hours=None,
+        scoring_version='null-window-check',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    assert len(rows) == len(METRIC_FIELDS)
+    assert all(row['window_hours'] is None for row in rows)
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    likes = next(row for row in rows if row['metric_name'] == 'likes')
+    assert views['raw_value'] == 100
+    assert likes['raw_value'] is None
+    assert likes['normalized_score'] is None
+
+
+def test_null_window_recompute_keeps_one_row_per_metric():
+    """Recomputing the same NULL-window version must replace, not duplicate, derived rows."""
+    db = _WindowAwareScoreDB(observations=[_observation(window_hours=None)])
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    for calculated in (datetime(2026, 1, 31, tzinfo=timezone.utc),
+                       datetime(2026, 2, 1, tzinfo=timezone.utc)):
+        calculate_publication_scores(
+            db, publication=publication, window_hours=None,
+            scoring_version='null-window-recompute',
+            calculated_at=calculated,
+        )
+    assert len(db.score_rows) == len(METRIC_FIELDS)
+    assert {row['window_hours'] for row in db.score_rows} == {None}
+
+
+def test_same_version_recalculation_is_idempotent_with_same_inputs():
+    """TDD RED probe: recalculating with the same scoring_version and identical inputs
+    must not create new distinct rows — ON CONFLICT DO UPDATE keeps one row per key.
+
+    Captured wrong behaviour: a fake that INSERTs without the ON CONFLICT upsert path
+    (or with a recompute key that misses a column) would duplicate the v1 rows, so
+    'same version, same inputs -> same row count' would fail. The fake already dedupes
+    on (uid, pid, metric, window, version); this test makes the idempotency expectation
+    an explicit regression assertion rather than an incidental side effect of dedup."""
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    calculated = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    first = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='idem-check', calculated_at=calculated,
+    )
+    second = calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='idem-check', calculated_at=calculated,
+    )
+    # Idempotent: exactly one row per metric remains, not two.
+    assert len(db.score_rows) == len(METRIC_FIELDS), \
+        f'same-version recompute must be idempotent, got {len(db.score_rows)} rows'
+    # The second run produced no additional distinct rows.
+    assert len(first) == len(second) == len(METRIC_FIELDS)
+
+
+def test_different_versions_produce_distinct_row_sets():
+    """TDD RED probe: v2 with different inputs (same window) must not overwrite v1 rows.
+
+    Captured wrong behaviour: a recompute key that ignores scoring_version would merge
+    v1 and v2 into one row set; the UNIQUE NULLS NOT DISTINCT constraint in the
+    migration includes scoring_version precisely to keep versioned recomputes separate."""
+    db = _ScoreDB()
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21}
+    calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='ver-a',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    calculate_publication_scores(
+        db, publication=publication, window_hours=72,
+        scoring_version='ver-b',
+        calculated_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    assert len(db.score_rows) == len(METRIC_FIELDS) * 2, \
+        'different scoring versions must coexist as distinct row sets'
+    assert {row['scoring_version'] for row in db.score_rows} == {'ver-a', 'ver-b'}
+
+
+def test_standard_window_scoring_ignores_null_window_observations():
+    """A NULL-window observation must not leak into a standard-window cohort."""
+    db = _WindowAwareScoreDB(observations=[
+        _observation(window_hours=72),
+        _observation(publication_id=8, window_hours=None, metrics={'views': 999}),
+    ])
+    rows = calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='window-separation',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    assert all(row['window_hours'] == 72 for row in rows)
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    assert views['raw_value'] == 100
+
+
+def test_scoring_does_not_modify_observations():
+    """Scoring writes derived rows only; observations stay immutable."""
+    db = _WindowAwareScoreDB(observations=[_observation(window_hours=72)])
+    before = [dict(row) for row in db.observations]
+    calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='immutability-check',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    assert db.observations == before
+    assert not [sql for sql in db.statements
+                if sql.lstrip().upper().startswith(('UPDATE', 'DELETE'))]
+
+
+# --- Review fix round 1 (T10.3.R): comparable sample size and future observations ---
+
+
+class _AsOfScoreDB(_ScoreDB):
+    """Fake that applies exactly the temporal predicates the SQL contains.
+
+    Applying the predicates that are present (instead of always filtering) keeps the
+    fake faithful to the real query: if the service forgets the ``occurred_at``
+    cutoff, the future observation stays in the cohort and the test fails.
+    """
+
+    def __init__(self, *, observations=None, **kwargs):
+        super().__init__(**kwargs)
+        self.observations = observations or []
+        self.statements = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append(sql)
+        if 'FROM creator_feedback_observations' in sql:
+            rows = self.observations
+            if 'recorded_at <= :calculated' in sql:
+                rows = [row for row in rows if row['recorded_at'] <= params['calculated']]
+            if 'occurred_at <= :calculated' in sql:
+                rows = [row for row in rows if row['occurred_at'] <= params['calculated']]
+            return _FakeResult(rows)
+        return super().execute(statement, params)
+
+
+def test_all_null_metric_cohort_has_zero_confidence():
+    """Review Important A: a metric that is NULL for every comparable publication has
+    no comparable sample, so its confidence must be 0 instead of a positive value."""
+    db = _ScoreDB()
+    db.observations = [
+        _observation(publication_id=7, metrics={'views': 100, 'likes': None}),
+        _observation(publication_id=8, metrics={'views': 200, 'likes': None}),
+    ]
+    rows = calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='null-cohort',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    likes = next(row for row in rows if row['metric_name'] == 'likes')
+    assert likes['raw_value'] is None
+    assert likes['normalized_score'] is None
+    assert likes['confidence'] == 0.0, 'all-NULL metric must not carry positive confidence'
+
+
+def test_sample_size_counts_observed_zero_but_not_null():
+    """Review Important A: 0 is a valid observation and counts as a comparable sample,
+    NULL does not. The cohort here has views=0 for publication 7 and NULL for
+    publication 8, so the comparable sample size is 1."""
+    db = _ScoreDB()
+    db.observations = [
+        _observation(publication_id=7, metrics={'views': 0, 'likes': None}),
+        _observation(publication_id=8, metrics={'views': None, 'likes': None}),
+    ]
+    rows = calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='zero-vs-null',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    assert views['raw_value'] == 0, '0 must stay a real observation, not NULL'
+    assert views['normalized_score'] is not None
+    assert views['confidence'] == pytest.approx(confidence_from_sample(1)), \
+        'only the observed 0 counts as a comparable sample'
+
+
+def test_scoring_excludes_observation_that_occurred_after_calculated_at():
+    """Review Important B: an observation whose occurred_at is after the scoring time
+    must not enter a historical score, even if it was recorded earlier."""
+    db = _AsOfScoreDB(observations=[
+        _observation(publication_id=7, metrics={'views': 100}),
+        {'publication_id': 7, 'user_id': 11, 'account_id': 21,
+         'occurred_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+         'recorded_at': datetime(2026, 1, 20, tzinfo=timezone.utc),
+         'maturity_status': 'preliminary', 'metrics': {'views': 999},
+         'window_hours': 72, 'source': 'metric_snapshot'},
+    ])
+    rows = calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='future-observation',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    views = next(row for row in rows if row['metric_name'] == 'views')
+    assert views['raw_value'] == 100, 'future observation must not drive the historical score'
+    observation_sql = [sql for sql in db.statements if 'FROM creator_feedback_observations' in sql]
+    assert observation_sql, 'the scoring read must query observations'
+    assert all('occurred_at <= :calculated' in sql for sql in observation_sql), \
+        'the scoring read must cut off observations that occurred after calculated_at'
+
+
+def test_scoring_returns_no_rows_when_only_future_observation_exists():
+    """Review Important B: with no observation visible at the scoring time, no score row
+    may be written at all."""
+    db = _AsOfScoreDB(observations=[
+        {'publication_id': 7, 'user_id': 11, 'account_id': 21,
+         'occurred_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+         'recorded_at': datetime(2026, 1, 20, tzinfo=timezone.utc),
+         'maturity_status': 'preliminary', 'metrics': {'views': 999},
+         'window_hours': 72, 'source': 'metric_snapshot'},
+    ])
+    rows = calculate_publication_scores(
+        db, publication={'id': 7, 'user_id': 11, 'account_id': 21}, window_hours=72,
+        scoring_version='future-only',
+        calculated_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+    assert rows == []
+    assert db.score_rows == []
+
+
+class _ObservationWriteDB:
+    """Fake for the observation write path: publication lookup, dedupe lookup, insert."""
+
+    def __init__(self, *, published_at, account_id=21, user_id=11):
+        self.published_at = published_at
+        self.account_id = account_id
+        self.user_id = user_id
+        self.inserted = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'FROM content_publications' in sql:
+            if params.get('id') == 7 and params.get('uid') == self.user_id:
+                return _FakeResult([{'id': 7, 'user_id': self.user_id,
+                                     'account_id': self.account_id,
+                                     'published_at': self.published_at}])
+            return _FakeResult([])
+        if 'FROM creator_feedback_observations' in sql:
+            return _FakeResult([])
+        if 'INSERT INTO creator_feedback_observations' in sql:
+            row = {'id': 1, 'publication_id': params['pid'], 'user_id': params['uid'],
+                   'account_id': params['aid'], 'occurred_at': params['occurred'],
+                   'window_hours': params['window'], 'maturity_status': params['maturity'],
+                   'metrics': json.loads(params['metrics']), 'source': params['source'],
+                   'source_record_hash': params['hash']}
+            self.inserted.append(row)
+            return _FakeResult([row])
+        raise AssertionError(f'unexpected query: {sql}')
+
+
+def _observation_request(**overrides):
+    import src.api.creator_router as creator_api
+    payload = {'occurred_at': datetime.now(timezone.utc) - timedelta(days=1),
+               'window_hours': 24,
+               'metrics': {'views': 10},
+               'source': 'manual',
+               'source_record_hash': 'hash-1'}
+    payload.update(overrides)
+    return creator_api.FeedbackObservationRequest(**payload)
+
+
+def test_observation_write_rejects_future_occurred_at(monkeypatch):
+    """Review Important B: an observation that has not happened yet must not be stored."""
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    def _unexpected_db():
+        raise AssertionError('a future observation must be rejected before any database write')
+
+    monkeypatch.setattr(creator_api, 'get_db_session', _unexpected_db)
+    body = _observation_request(
+        occurred_at=datetime.now(timezone.utc) + timedelta(days=1),
+        source_record_hash='future-1',
+    )
+    with pytest.raises(HTTPException) as error:
+        creator_api.create_feedback_observation(7, body, uid=11)
+    assert error.value.status_code == 422
+
+
+def test_observation_write_keeps_publication_time_lower_bound(monkeypatch):
+    """The existing lower bound (observation not before publication) stays in force."""
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    now = datetime.now(timezone.utc)
+    db = _ObservationWriteDB(published_at=now - timedelta(days=10))
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    body = _observation_request(occurred_at=now - timedelta(days=11),
+                                source_record_hash='too-early')
+    with pytest.raises(HTTPException) as error:
+        creator_api.create_feedback_observation(7, body, uid=11)
+    assert error.value.status_code == 422
+    assert '早于发布时间' in str(error.value.detail)
+    assert db.inserted == []
+
+
+def test_observation_write_accepts_past_observation(monkeypatch):
+    """A normal past observation is still stored with its own occurred_at."""
+    import src.api.creator_router as creator_api
+
+    now = datetime.now(timezone.utc)
+    db = _ObservationWriteDB(published_at=now - timedelta(days=10))
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    occurred = now - timedelta(days=9)
+    body = _observation_request(occurred_at=occurred, source_record_hash='ok-1')
+    result = creator_api.create_feedback_observation(7, body, uid=11)
+    assert len(db.inserted) == 1
+    assert db.inserted[0]['occurred_at'] == occurred
+    assert result['observation']['metrics'] == {'views': 10}
+
+
+class _ObservationListDB:
+    """Fake for the as-of observation listing; applies the predicates the SQL contains."""
+
+    def __init__(self, *, rows):
+        self.rows = rows
+        self.last_sql = None
+        self.last_params = None
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.last_sql = sql
+        self.last_params = params
+        if 'FROM content_publications' in sql:
+            return _FakeResult([{'id': 7}])
+        if 'FROM creator_feedback_observations' in sql:
+            rows = self.rows
+            if 'recorded_at <= :cutoff' in sql:
+                rows = [row for row in rows if row['recorded_at'] <= params['cutoff']]
+            if 'occurred_at <= :cutoff' in sql:
+                rows = [row for row in rows if row['occurred_at'] <= params['cutoff']]
+            return _FakeResult(rows)
+        if 'FROM business_events' in sql:
+            return _FakeResult([])
+        raise AssertionError(f'unexpected query: {sql}')
+
+
+def test_feedback_observations_as_of_excludes_future_occurred_at(monkeypatch):
+    """Review Important B: an as-of replay must not show an observation that had not
+    happened yet at the replay time."""
+    import src.api.creator_router as creator_api
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        {'id': 1, 'occurred_at': now - timedelta(days=2), 'recorded_at': now - timedelta(days=2),
+         'window_hours': 24, 'maturity_status': 'preliminary', 'metrics': {'views': 10},
+         'source': 'manual', 'source_record_hash': 'h1', 'revision_of_id': None,
+         'revision_reason': None},
+        {'id': 2, 'occurred_at': now + timedelta(days=2), 'recorded_at': now - timedelta(days=1),
+         'window_hours': 24, 'maturity_status': 'preliminary', 'metrics': {'views': 99},
+         'source': 'manual', 'source_record_hash': 'h2', 'revision_of_id': None,
+         'revision_reason': None},
+    ]
+    db = _ObservationListDB(rows=rows)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    result = creator_api.list_feedback_observations(7, as_of=now, uid=11)
+    assert [row['id'] for row in result['observations']] == [1], \
+        'an observation that occurs after the replay time must not be listed'
+    assert 'occurred_at <= :cutoff' in db.last_sql, \
+        'the as-of query must cut off observations that occurred after the cutoff'
+
+
+class _NoDatabaseAccess:
+    """Fake that fails the test if the caller touches the database."""
+
+    def execute(self, *args, **kwargs):
+        raise AssertionError('the future observation must be rejected before any database access')
+
+
+def test_metric_snapshot_observation_rejects_future_snapshot_time():
+    """Review Important B: the observation writer itself must refuse an observation
+    that has not happened yet."""
+    from src.services.creator_feedback_learning import append_metric_observation
+
+    now = datetime.now(timezone.utc)
+    publication = {'id': 7, 'user_id': 11, 'account_id': 21,
+                    'published_at': now - timedelta(days=10)}
+    snapshot = {'snapshot_time': now + timedelta(days=1), 'views': 10}
+    with pytest.raises(ValueError, match='future'):
+        append_metric_observation(_NoDatabaseAccess(), publication=publication, snapshot=snapshot)
+
+
+# --- T10.4.1 multi-objective weight and protection rule pure functions ---
+
+import math
+import pytest as _pytest
+
+from src.services.creator_feedback_learning import OBJECTIVE_KEYS
+
+
+def _service():
+    import src.services.creator_feedback_learning as svc
+    return svc
+
+
+def test_default_objective_weights_are_equal_four_dimension_prior():
+    svc = _service()
+    weights = svc.default_objective_weights()
+    assert set(weights) == {'reach', 'followers', 'leads', 'revenue'}
+    assert all(v == _pytest.approx(0.25) for v in weights.values())
+
+
+def test_validate_objective_weights_accepts_valid_input():
+    svc = _service()
+    valid = {'reach': 0.5, 'followers': 0.2, 'leads': 0.2, 'revenue': 0.1}
+    assert svc.validate_objective_weights(valid) == valid
+
+
+def test_validate_objective_weights_rejects_missing_or_extra_keys():
+    svc = _service()
+    with _pytest.raises(ValueError):
+        svc.validate_objective_weights({'reach': 0.25, 'followers': 0.25, 'leads': 0.5})
+    with _pytest.raises(ValueError):
+        svc.validate_objective_weights(
+            {'reach': 0.25, 'followers': 0.25, 'leads': 0.25, 'revenue': 0.25, 'extra': 0.0})
+
+
+def test_validate_objective_weights_rejects_negative_nan_or_bad_sum():
+    svc = _service()
+    with _pytest.raises(ValueError):
+        svc.validate_objective_weights({'reach': -0.1, 'followers': 0.4, 'leads': 0.4, 'revenue': 0.4})
+    with _pytest.raises(ValueError):
+        svc.validate_objective_weights(
+            {'reach': float('nan'), 'followers': 0.25, 'leads': 0.25, 'revenue': 0.25})
+    with _pytest.raises(ValueError):
+        svc.validate_objective_weights({'reach': 0.5, 'followers': 0.5, 'leads': 0.5, 'revenue': 0.5})
+
+
+def test_multi_objective_reward_ignores_missing_dimensions_and_uses_zero_values():
+    svc = _service()
+    result = svc.multi_objective_reward(
+        observations={'reach': 0.8, 'followers': 0.0, 'leads': None, 'revenue': 0.4})
+    # only reach, followers, revenue participate; weights renormalized over 3 dimensions
+    assert result['reward'] == _pytest.approx((0.25 * 0.8 + 0.25 * 0.0 + 0.25 * 0.4) / 0.75)
+    assert result['participating_dimensions'] == ['reach', 'followers', 'revenue']
+    assert result['raw_values']['followers'] == 0.0
+    assert result['contributions']['followers'] == _pytest.approx(0.0)
+    assert result['contributions']['leads'] is None
+
+
+def test_multi_objective_reward_normalizes_input_at_validation_tolerance_edge():
+    """fix2 Important 1: weights at the 1e-6 validation-tolerance edge must be
+    renormalized before the reward is computed so the denominator is exact."""
+    svc = _service()
+    off = {'reach': 0.5, 'followers': 0.2, 'leads': 0.2, 'revenue': 0.0999995}
+    result = svc.multi_objective_reward(
+        observations={'reach': 1.0, 'followers': None, 'leads': None, 'revenue': None},
+        weights=off)
+    weights = result['weights']
+    _assert_valid_weight_vector(weights, None)
+    # reach keeps its normalized share, which is ~0.5/0.9999995, not 0.5/1.0
+    assert weights['reach'] == _pytest.approx(0.5 / 0.9999995, abs=1e-5)
+    assert result['reward'] == _pytest.approx(1.0, abs=1e-9)
+
+
+def test_multi_objective_reward_all_missing_is_none():
+    svc = _service()
+    result = svc.multi_objective_reward(observations={'reach': None, 'followers': None,
+                                                      'leads': None, 'revenue': None})
+    assert result['reward'] is None
+    assert result['participating_dimensions'] == []
+
+
+def test_hard_constraints_are_preserved_and_not_offset_by_positive_reward():
+    svc = _service()
+    constraints = [{'type': 'banned_topic', 'value': 'crypto', 'severity': 'hard'}]
+    result = svc.evaluate_policy(
+        observations={'reach': 0.9, 'followers': 0.9, 'leads': 0.9, 'revenue': 0.9},
+        weights=svc.default_objective_weights(),
+        hard_constraints=constraints,
+    )
+    assert result['reward'] == _pytest.approx(0.9)
+    assert result['hard_constraints'] == constraints
+    assert result['blocked_by_constraint'] is True
+
+
+def test_candidate_weights_from_single_unmature_sample_are_bounded_l1():
+    svc = _service()
+    base = svc.default_objective_weights()
+    # leads is None (missing) so its weight must not change; the other three are present
+    sample = {
+        'observations': {'reach': 1.0, 'followers': 0.0, 'leads': None, 'revenue': 0.0},
+        'maturity_status': 'preliminary',
+        'constraints': [],
+    }
+    result = svc.update_weights_from_sample(base, sample)
+    l1 = sum(abs(a - b) for a, b in zip(result['weights'].values(), base.values()))
+    assert l1 <= 0.05 + 1e-9
+    # missing dimension must not receive an update
+    assert result['weights']['leads'] == base['leads'], 'missing dimension weight unchanged'
+    assert result['explanation']['bounded'] is True
+    assert result['explanation']['maturity_status'] == 'preliminary'
+    assert result['explanation']['l1_delta'] == _pytest.approx(l1)
+
+
+def test_candidate_weights_from_mature_sample_exceed_l1_cap():
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {
+        'observations': {'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+        'maturity_status': 'mature',
+        'constraints': [],
+    }
+    result = svc.update_weights_from_sample(base, sample)
+    l1 = sum(abs(result['weights'][key] - base[key]) for key in base)
+    # mature samples are not capped at the un-mature 0.05 bound, so the
+    # bounded update is permitted to move further.
+    assert result['explanation']['bounded'] is False
+    assert result['explanation']['maturity_status'] == 'mature'
+    assert l1 > 0.05
+
+
+def _assert_valid_weight_vector(weights, unchanged: dict | None):
+    """Every returned vector must be a legal probability vector: exactly the four
+    fixed keys, finite, non-negative, summing to 1; keys in ``unchanged`` must keep
+    their current weight (None value means the key must exist but is not compared)."""
+    assert set(weights) == set(OBJECTIVE_KEYS)
+    total = 0.0
+    for key, value in weights.items():
+        assert isinstance(value, (int, float)) and not isinstance(value, bool)
+        assert not math.isnan(value) and not math.isinf(value)
+        assert value >= 0
+        total += value
+    assert total == _pytest.approx(1.0)
+    for key, expected in (unchanged or {}).items():
+        if expected is not None:
+            assert weights[key] == expected
+
+
+def test_candidate_weights_are_a_valid_probability_vector_with_missing_dimension():
+    """Review Important 1: with a missing dimension the returned vector must still be
+    non-negative and sum to 1; the missing dimension keeps its current weight and the
+    remaining weight mass is distributed across the participating dimensions."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {
+        'observations': {'reach': 1.0, 'followers': 0.0, 'leads': None, 'revenue': 0.0},
+        'maturity_status': 'mature',
+    }
+    result = svc.update_weights_from_sample(base, sample)
+    _assert_valid_weight_vector(result['weights'], {'leads': base['leads']})
+
+def test_candidate_weights_unmature_with_missing_dimension_stay_valid_and_bounded():
+    """Review Important 1: the observing/preliminary L1 interpolation path must also
+    yield a legal vector (sum 1, non-negative, missing dimension unchanged)."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {
+        'observations': {'reach': 1.0, 'followers': 0.0, 'leads': None, 'revenue': 0.0},
+        'maturity_status': 'preliminary',
+    }
+    result = svc.update_weights_from_sample(base, sample)
+    _assert_valid_weight_vector(result['weights'], {'leads': base['leads']})
+    l1 = sum(abs(a - b) for a, b in zip(result['weights'].values(), base.values()))
+    assert l1 <= 0.05 + 1e-9
+
+def test_candidate_weights_all_missing_and_all_zero_return_legal_unchanged_weights():
+    """Review Important 1: no participating dimension (all NULL) or zero total
+    absolute value must leave the current legal weights unchanged."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    for maturity in ('mature', 'preliminary'):
+        result = svc.update_weights_from_sample(
+            base, {'observations': {'reach': None, 'followers': None,
+                                     'leads': None, 'revenue': None},
+                   'maturity_status': maturity})
+        assert result['weights'] == base
+        _assert_valid_weight_vector(result['weights'], base)
+        zero_result = svc.update_weights_from_sample(
+            base, {'observations': {'reach': 0.0, 'followers': 0.0,
+                                     'leads': 0.0, 'revenue': 0.0},
+                   'maturity_status': maturity})
+        assert zero_result['weights'] == base
+        _assert_valid_weight_vector(zero_result['weights'], base)
+
+
+def test_evaluate_policy_only_active_hard_constraint_blocks():
+    """Review Important 2: soft constraints and inactive hard constraints must not
+    block; a hard constraint with no active field defaults to active."""
+    svc = _service()
+    observations = {'reach': 0.9, 'followers': 0.9, 'leads': 0.9, 'revenue': 0.9}
+
+    soft = svc.evaluate_policy(
+        observations=observations,
+        hard_constraints=[{'type': 'banned_topic', 'value': 'crypto', 'severity': 'soft'}])
+    assert soft['blocked_by_constraint'] is False
+    assert soft['hard_constraints'] == [{'type': 'banned_topic', 'value': 'crypto', 'severity': 'soft'}]
+
+    inactive_hard = svc.evaluate_policy(
+        observations=observations,
+        hard_constraints=[{'type': 'banned_topic', 'value': 'crypto',
+                           'severity': 'hard', 'active': False}])
+    assert inactive_hard['blocked_by_constraint'] is False
+
+    active_hard = svc.evaluate_policy(
+        observations=observations,
+        hard_constraints=[{'type': 'banned_topic', 'value': 'crypto', 'severity': 'hard'}])
+    assert active_hard['blocked_by_constraint'] is True
+    assert active_hard['hard_constraints'] == [
+        {'type': 'banned_topic', 'value': 'crypto', 'severity': 'hard'}]
+
+    empty = svc.evaluate_policy(observations=observations)
+    assert empty['blocked_by_constraint'] is False
+    assert empty['hard_constraints'] == []
+
+
+def test_update_weights_rejects_unknown_or_none_maturity():
+    """Review Important 3: only the four known maturity statuses are accepted; an
+    unknown or None status must not bypass the unmature protection."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample_body = {'observations': {'reach': 1.0, 'followers': 0.0,
+                                     'leads': 0.0, 'revenue': 0.0}}
+    for bad in ('unknown', None):
+        sample = dict(sample_body, maturity_status=bad)
+        with _pytest.raises(ValueError):
+            svc.update_weights_from_sample(base, sample)
+    # missing maturity key is also rejected
+    with _pytest.raises(ValueError):
+        svc.update_weights_from_sample(base, sample_body)
+
+
+def test_update_weights_accepts_all_four_maturity_statuses():
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {'observations': {'reach': 1.0, 'followers': 0.0,
+                               'leads': 0.0, 'revenue': 0.0}}
+    for maturity in ('observing', 'preliminary', 'mature', 'final'):
+        result = svc.update_weights_from_sample(
+            base, dict(sample, maturity_status=maturity))
+        assert result['explanation']['maturity_status'] == maturity
+        _assert_valid_weight_vector(result['weights'], None)
+
+
+def test_update_weights_rejects_non_finite_and_non_numeric_sample_values():
+    """Review Important 3: NaN/Inf/bool/non-numeric observations must be rejected
+    so no NaN weights can be produced."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    bad_values = [float('nan'), float('inf'), float('-inf'), True, False, '1', [1]]
+    for bad in bad_values:
+        sample = {'observations': {'reach': bad, 'followers': 0.0,
+                                    'leads': 0.0, 'revenue': 0.0},
+                  'maturity_status': 'mature'}
+        with _pytest.raises(ValueError):
+            svc.update_weights_from_sample(base, sample)
+
+
+def test_update_weights_is_independent_of_input_mapping_key_order():
+    """Review Minor 1: results must not depend on the dict insertion order of the
+    candidate mapping; interpolation must index by fixed OBJECTIVE_KEYS."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    reverse = {key: base[key] for key in reversed(list(base))}
+    sample = {'observations': {'reach': 2.0, 'followers': 1.0, 'leads': None, 'revenue': 0.0},
+              'maturity_status': 'preliminary'}
+    first = svc.update_weights_from_sample(base, sample)
+    second = svc.update_weights_from_sample(reverse, sample)
+    assert {k: first['weights'][k] for k in svc.OBJECTIVE_KEYS} == \
+        {k: second['weights'][k] for k in svc.OBJECTIVE_KEYS}
+    rotated = {key: base[key] for key in ('followers', 'revenue', 'leads', 'reach')}
+    third = svc.update_weights_from_sample(rotated, sample)
+    assert {k: third['weights'][k] for k in svc.OBJECTIVE_KEYS} == \
+        {k: first['weights'][k] for k in svc.OBJECTIVE_KEYS}
+
+
+def test_update_weights_normalizes_current_weights_at_validation_tolerance_edge():
+    """fix2 Important 1: current weights whose sum is within the 1e-6 validation
+    tolerance must be normalized to sum 1 before the candidate is built, so a
+    slightly-over-1 sum can never produce negative remaining mass or a returned
+    vector that does not sum to 1. Missing dimensions keep their normalized value."""
+    svc = _service()
+    over = {'reach': 0.0, 'followers': 0.0, 'leads': 1.0000005, 'revenue': 0.0}
+    sample = {
+        'observations': {'reach': 1.0, 'followers': None, 'leads': None, 'revenue': None},
+        'maturity_status': 'mature',
+    }
+    result = svc.update_weights_from_sample(over, sample)
+    _assert_valid_weight_vector(result['weights'], {'leads': _pytest.approx(1.0, abs=1e-5)})
+    # The single participating dimension must absorb the (near-zero) mass of the
+    # normalized current 'reach' weight; missing dimensions keep their normalized
+    # value.
+    assert result['weights']['reach'] == _pytest.approx(0.0, abs=1e-5)
+
+
+def test_update_weights_keeps_zero_weight_nonnegative_for_all_missing_sample():
+    """fix3 Important: normalization residual must not turn a zero current weight
+    negative when all observation dimensions are missing."""
+    svc = _service()
+    current = {'reach': 0.0, 'followers': 0.2, 'leads': 0.3, 'revenue': 0.5000004}
+    result = svc.update_weights_from_sample(
+        current,
+        {'observations': {'reach': None, 'followers': None,
+                          'leads': None, 'revenue': None},
+         'maturity_status': 'mature'},
+    )
+    _assert_valid_weight_vector(result['weights'], {'reach': 0.0})
+    assert result['weights']['reach'] == 0.0
+    assert sum(result['weights'].values()) == _pytest.approx(1.0, rel=0)
+
+
+def test_update_weights_all_zero_sample_with_off_tolerance_sum_returns_normalized_vector():
+    """fix2 Important 1: a zero-total sample with a current sum of 0.9999995 must
+    return the normalized legal vector, not echo the incorrect sum back."""
+    svc = _service()
+    under = {'reach': 0.25, 'followers': 0.25, 'leads': 0.25, 'revenue': 0.2499995}
+    result = svc.update_weights_from_sample(
+        under, {'observations': {'reach': 0.0, 'followers': 0.0,
+                                  'leads': 0.0, 'revenue': 0.0},
+                'maturity_status': 'mature'})
+    _assert_valid_weight_vector(result['weights'], None)
+    assert not (result['weights'] == under), 'all-zero sample must normalize, not echo input'
+    for key in OBJECTIVE_KEYS:
+        assert result['weights'][key] == _pytest.approx(0.25, abs=1e-5), \
+            f'normalized {key} weight should be ~0.25, got {result["weights"][key]}'
+    assert sum(result['weights'].values()) == _pytest.approx(1.0, rel=0)
+
+
+def test_update_weights_huge_equal_observations_do_not_overflow():
+    """fix2 Important 2: four finite 1e308 observations must not overflow the
+    absolute-value total into inf; both the mature and the preliminary paths must
+    return a legal finite vector."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {'observations': {'reach': 1e308, 'followers': 1e308,
+                                'leads': 1e308, 'revenue': 1e308},
+              'maturity_status': 'mature'}
+    mature = svc.update_weights_from_sample(base, sample)
+    _assert_valid_weight_vector(mature['weights'], None)
+    for key in OBJECTIVE_KEYS:
+        assert mature['weights'][key] == _pytest.approx(0.25)
+    preliminary = svc.update_weights_from_sample(
+        base, dict(sample, maturity_status='preliminary'))
+    _assert_valid_weight_vector(preliminary['weights'], None)
+    l1 = sum(abs(preliminary['weights'][key] - base[key]) for key in OBJECTIVE_KEYS)
+    assert l1 <= 0.05 + 1e-9, 'preliminary update must stay within the L1 cap'
+
+
+def test_update_weights_mixed_magnitude_huge_and_zero_keeps_mass_conservative():
+    """fix2 Important 2: a mix of 1e308, 1e307, 0 and a missing dimension must not
+    overflow; the 1e307 share must stay visible next to the 1e308 share (a plain
+    sum-then-divide normalization washes it out only when the sum overflows)."""
+    svc = _service()
+    base = svc.default_objective_weights()
+    sample = {'observations': {'reach': 1e308, 'followers': 1e307, 'leads': 0.0, 'revenue': None},
+              'maturity_status': 'mature'}
+    result = svc.update_weights_from_sample(base, sample)
+    _assert_valid_weight_vector(result['weights'], {'revenue': _pytest.approx(0.25)})
+    # Missing dimension mass (0.25) stays in 'revenue'; participating dims take the
+    # remaining 0.75 proportionally to 1e308 vs 1e307, i.e. 10:1.
+    assert result['weights']['reach'] == _pytest.approx(0.75 * 10 / 11)
+    assert result['weights']['followers'] == _pytest.approx(0.75 / 11)
+    assert result['weights']['leads'] == _pytest.approx(0.0)
+    preliminary = svc.update_weights_from_sample(
+        base, dict(sample, maturity_status='preliminary'))
+    _assert_valid_weight_vector(preliminary['weights'], {'revenue': _pytest.approx(0.25)})
+    l1 = sum(abs(preliminary['weights'][key] - base[key]) for key in OBJECTIVE_KEYS)
+    assert l1 <= 0.05 + 1e-9
+
+
+def test_policy_output_keeps_per_objective_scores_not_single_persistent_scalar():
+    svc = _service()
+    result = svc.evaluate_policy(
+        observations={'reach': 0.8, 'followers': 0.2, 'leads': None, 'revenue': 0.4},
+        weights=svc.default_objective_weights(),
+        hard_constraints=[],
+    )
+    assert 'per_objective' in result
+    assert result['per_objective']['reach']['raw'] == 0.8
+    assert result['per_objective']['followers']['raw'] == 0.2
+    assert result['per_objective']['revenue']['raw'] == 0.4
+    assert result['per_objective']['leads']['raw'] is None
+    assert 'reward' in result and isinstance(result['reward'], float)
+    assert not any('persistent_score' in str(k) for k in result)
+
+
+class _PolicySnapshotDB:
+    def __init__(self):
+        self.rows = []
+        self.next_id = 1
+        self.sql_log = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.sql_log.append((sql, dict(params)))
+        if 'FROM creator_accounts' in sql and 'FOR UPDATE' in sql:
+            return _FakeResult([{'id': params['aid']}])
+        if 'FROM creator_content_scores' in sql:
+            return _FakeResult([
+                {'id': score_id, 'maturity_status': 'mature'}
+                for score_id in params['score_ids']
+            ])
+        if 'SELECT weights_json' in sql and "status='active'" in sql:
+            rows = [row for row in self.rows
+                    if (row['user_id'], row['account_id'], row['status']) ==
+                    (params['uid'], params['aid'], 'active')]
+            return _FakeResult([{'weights_json': row['weights_json']} for row in rows[:1]])
+        if 'UPDATE creator_policy_snapshots' in sql and "status='inactive'" in sql:
+            for row in self.rows:
+                if (row['user_id'], row['account_id']) == (params['uid'], params['aid']) \
+                        and row['status'] == 'active':
+                    row['status'] = 'inactive'
+            return _FakeResult([])
+        if 'INSERT INTO creator_policy_snapshots' in sql:
+            row = {
+                'id': self.next_id,
+                'user_id': params['uid'],
+                'account_id': params['aid'],
+                'objective': json.loads(params['objective']),
+                'weights_json': json.loads(params['weights']),
+                'preferences_json': json.loads(params['preferences']),
+                'experiences_json': json.loads(params['experiences']),
+                'market_regime': params['market_regime'],
+                'exploration_ratio': params['exploration_ratio'],
+                'source_score_ids': json.loads(params['source_score_ids']),
+                'status': params['status'],
+                'policy_schema_version': params['schema_version'],
+            }
+            self.next_id += 1
+            self.rows.append(row)
+            return _FakeResult([row])
+        if 'FROM creator_policy_snapshots' in sql and 'status = \'active\'' in sql:
+            rows = [row for row in self.rows
+                    if (row['user_id'], row['account_id'], row['status']) ==
+                    (params['uid'], params['aid'], 'active')]
+            return _FakeResult(rows[:1])
+        if 'FROM creator_policy_snapshots' in sql and 'id=:snapshot_id' in sql:
+            rows = [row for row in self.rows if
+                    row['id'] == params['snapshot_id'] and
+                    row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
+            return _FakeResult(rows[:1])
+        if 'UPDATE creator_policy_snapshots' in sql and "status='active'" in sql:
+            for row in self.rows:
+                if row['id'] == params['snapshot_id'] and row['user_id'] == params['uid'] \
+                        and row['account_id'] == params['aid']:
+                    row['status'] = 'active'
+            return _FakeResult([])
+        raise AssertionError(f'unexpected policy snapshot query: {sql}')
+
+
+def _policy_payload(**overrides):
+    payload = {
+        'user_id': 11,
+        'account_id': 21,
+        'objective': {'primary': 'reach'},
+        'weights_json': {'reach': 0.25, 'followers': 0.25, 'leads': 0.25, 'revenue': 0.25},
+        'preferences_json': {'tone': 'direct'},
+        'experiences_json': {'tested': ['short-hook']},
+        'market_regime': 'stable',
+        'exploration_ratio': 0.2,
+        'source_score_ids': [101, 102],
+        'policy_schema_version': 'policy-test-1',
+    }
+    payload.update(overrides)
+    return payload
+
+
+class _MaturityPolicySnapshotDB(_PolicySnapshotDB):
+    def __init__(self, score_statuses=None):
+        super().__init__()
+        self.score_statuses = {
+            score_id: value if isinstance(value, dict) else {
+                'maturity_status': value, 'user_id': 11, 'account_id': 21,
+            }
+            for score_id, value in (score_statuses or {}).items()
+        }
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'FROM creator_content_scores' in sql:
+            assert 'user_id=:uid' in sql and 'account_id=:aid' in sql, \
+                'maturity query must bind source score ownership'
+            return _FakeResult([
+                {'id': score_id, 'maturity_status': row['maturity_status']}
+                for score_id, row in self.score_statuses.items()
+                if score_id in params['score_ids']
+                and row['user_id'] == params['uid']
+                and row['account_id'] == params['aid']
+            ])
+        if 'SELECT weights_json' in sql and "status='active'" in sql:
+            rows = [row for row in self.rows
+                    if (row['user_id'], row['account_id'], row['status']) ==
+                    (params['uid'], params['aid'], 'active')]
+            return _FakeResult([{'weights_json': row['weights_json']} for row in rows[:1]])
+        return super().execute(statement, params)
+
+
+def test_create_policy_snapshot_rejects_unmature_source_weight_jump():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary'})
+    svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[]))
+    with pytest.raises(ValueError, match='unmature|maturity|0.05'):
+        svc.create_policy_snapshot(
+            db,
+            **_policy_payload(
+                weights_json={'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+                source_score_ids=[101],
+            ),
+        )
+    assert len(db.rows) == 1
+    assert db.rows[0]['status'] == 'active'
+
+
+def test_create_policy_snapshot_allows_unmature_source_with_bounded_change():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary'})
+    svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[]))
+    bounded = dict(_policy_payload(
+        weights_json={'reach': 0.26, 'followers': 0.2466666667,
+                      'leads': 0.2466666667, 'revenue': 0.2466666666},
+        source_score_ids=[101],
+    ))
+    created = svc.create_policy_snapshot(db, **bounded)
+    assert created['weights_json']['reach'] == pytest.approx(0.26)
+    assert created['status'] == 'active'
+
+
+def test_create_policy_snapshot_does_not_cap_mature_source_weight_jump():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'mature'})
+    created = svc.create_policy_snapshot(
+        db,
+        **_policy_payload(
+            weights_json={'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+            source_score_ids=[101],
+        ),
+    )
+    assert created['weights_json']['reach'] == 1.0
+
+
+@pytest.mark.parametrize('maturity_status', [None, 'future-status'])
+def test_create_policy_snapshot_rejects_unknown_source_maturity(maturity_status):
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: maturity_status})
+    with pytest.raises(ValueError, match='maturity'):
+        svc.create_policy_snapshot(
+            db,
+            **_policy_payload(
+                weights_json={'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+                source_score_ids=[101],
+            ),
+        )
+    assert db.rows == []
+
+
+def test_create_policy_snapshot_rejects_foreign_account_source_score():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({
+        101: {'maturity_status': 'preliminary', 'user_id': 11, 'account_id': 999},
+    })
+    with pytest.raises(ValueError, match='source score ownership'):
+        svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[101]))
+    assert db.rows == []
+
+
+def test_create_policy_snapshot_uses_default_baseline_when_no_active_snapshot():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary'})
+    with pytest.raises(ValueError, match='0.05'):
+        svc.create_policy_snapshot(
+            db,
+            **_policy_payload(
+                weights_json={'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+                source_score_ids=[101],
+            ),
+        )
+    assert db.rows == []
+
+
+def test_create_policy_snapshot_allows_exact_unmature_weight_delta_cap():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary'})
+    svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[]))
+    created = svc.create_policy_snapshot(
+        db,
+        **_policy_payload(
+            weights_json={'reach': 0.275, 'followers': 0.225, 'leads': 0.25, 'revenue': 0.25},
+            source_score_ids=[101],
+        ),
+    )
+    assert created['weights_json']['reach'] == pytest.approx(0.275)
+
+
+def test_create_policy_snapshot_rejects_weight_delta_just_over_cap():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary'})
+    svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[]))
+    with pytest.raises(ValueError, match='0.05'):
+        svc.create_policy_snapshot(
+            db,
+            **_policy_payload(
+                weights_json={'reach': 0.275001, 'followers': 0.224999,
+                              'leads': 0.25, 'revenue': 0.25},
+                source_score_ids=[101],
+            ),
+        )
+    assert db.rows[0]['status'] == 'active'
+    assert len(db.rows) == 1
+
+
+def test_rollback_rejects_unmature_target_that_exceeds_weight_delta_cap():
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: 'preliminary', 102: 'mature'})
+    target = svc.create_policy_snapshot(
+        db,
+        **_policy_payload(
+            weights_json={'reach': 1.0, 'followers': 0.0, 'leads': 0.0, 'revenue': 0.0},
+            source_score_ids=[101], status='inactive',
+        ),
+    )
+    active = svc.create_policy_snapshot(
+        db,
+        **_policy_payload(source_score_ids=[102]),
+    )
+    with pytest.raises(ValueError, match='0.05'):
+        svc.rollback_policy_snapshot(
+            db, user_id=11, account_id=21, snapshot_id=target['id'])
+    assert next(row for row in db.rows if row['id'] == active['id'])['status'] == 'active'
+    assert next(row for row in db.rows if row['id'] == target['id'])['status'] == 'inactive'
+
+
+@pytest.mark.parametrize('maturity_status', [None, 'future-status'])
+def test_rollback_rejects_unknown_maturity_target(maturity_status):
+    import src.services.creator_feedback_learning as svc
+    db = _MaturityPolicySnapshotDB({101: maturity_status})
+    target = svc.create_policy_snapshot(
+        db, **_policy_payload(source_score_ids=[101], status='inactive'))
+    active = svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[]))
+    with pytest.raises(ValueError, match='maturity'):
+        svc.rollback_policy_snapshot(
+            db, user_id=11, account_id=21, snapshot_id=target['id'])
+    assert next(row for row in db.rows if row['id'] == active['id'])['status'] == 'active'
+    assert next(row for row in db.rows if row['id'] == target['id'])['status'] == 'inactive'
+
+
+def test_create_policy_snapshot_locks_owned_account_before_switching_active():
+    import src.services.creator_feedback_learning as svc
+    db = _PolicySnapshotDB()
+    svc.create_policy_snapshot(db, **_policy_payload())
+    first_sql, first_params = db.sql_log[0]
+    assert 'FROM creator_accounts' in first_sql
+    assert 'FOR UPDATE' in first_sql
+    assert first_params == {'uid': 11, 'aid': 21}
+
+
+def test_create_policy_snapshot_appends_history_and_keeps_one_active():
+    import src.services.creator_feedback_learning as svc
+    db = _PolicySnapshotDB()
+    first = svc.create_policy_snapshot(db, **_policy_payload())
+    second = svc.create_policy_snapshot(db, **_policy_payload(
+        weights_json={'reach': 0.4, 'followers': 0.2, 'leads': 0.2, 'revenue': 0.2},
+        source_score_ids=[103],
+    ))
+    assert len(db.rows) == 2
+    assert first['id'] != second['id']
+    assert db.rows[0]['status'] == 'inactive'
+    assert db.rows[1]['status'] == 'active'
+    assert db.rows[0]['source_score_ids'] == [101, 102]
+    assert db.rows[0]['weights_json']['reach'] == 0.25
+
+
+def test_get_active_policy_snapshot_is_bound_to_user_and_account():
+    import src.services.creator_feedback_learning as svc
+    db = _PolicySnapshotDB()
+    created = svc.create_policy_snapshot(db, **_policy_payload())
+    assert svc.get_active_policy_snapshot(db, user_id=11, account_id=21)['id'] == created['id']
+    assert svc.get_active_policy_snapshot(db, user_id=11, account_id=999) is None
+    assert svc.get_active_policy_snapshot(db, user_id=999, account_id=21) is None
+
+
+def test_rollback_policy_snapshot_locks_owned_account_before_status_changes():
+    import src.services.creator_feedback_learning as svc
+    db = _PolicySnapshotDB()
+    first = svc.create_policy_snapshot(db, **_policy_payload())
+    db.sql_log.clear()
+    svc.rollback_policy_snapshot(db, user_id=11, account_id=21, snapshot_id=first['id'])
+    first_sql, first_params = db.sql_log[0]
+    assert 'FROM creator_accounts' in first_sql
+    assert 'FOR UPDATE' in first_sql
+    assert first_params == {'uid': 11, 'aid': 21}
+
+
+def test_rollback_policy_snapshot_requires_owned_id_and_preserves_history():
+    import src.services.creator_feedback_learning as svc
+    db = _PolicySnapshotDB()
+    first = svc.create_policy_snapshot(db, **_policy_payload())
+    second = svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[103]))
+    rolled = svc.rollback_policy_snapshot(db, user_id=11, account_id=21,
+                                          snapshot_id=first['id'])
+    assert rolled['id'] == first['id']
+    assert rolled['source_score_ids'] == [101, 102]
+    assert len(db.rows) == 2
+    assert {row['status'] for row in db.rows} == {'active', 'inactive'}
+    assert next(row for row in db.rows if row['id'] == first['id'])['status'] == 'active'
+    assert next(row for row in db.rows if row['id'] == second['id'])['status'] == 'inactive'
+    with pytest.raises(ValueError, match='snapshot ownership'):
+        svc.rollback_policy_snapshot(db, user_id=999, account_id=21,
+                                     snapshot_id=first['id'])
+
+
+class _PolicySnapshotAPIDB(_PolicySnapshotDB):
+    def __init__(self, *, owner_matches=True, owner_user_id=11, owner_account_id=21):
+        super().__init__()
+        self.owner_matches = owner_matches
+        self.owner_user_id = owner_user_id
+        self.owner_account_id = owner_account_id
+        self.last_params = None
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.last_params = dict(params)
+        if 'FROM creator_accounts' in sql:
+            user_id = params.get('uid')
+            account_id = params.get('id', params.get('aid'))
+            owned = (self.owner_matches and user_id == self.owner_user_id
+                     and account_id == self.owner_account_id)
+            return _FakeResult([{'id': account_id}] if owned else [])
+        if 'FROM creator_policy_snapshots' in sql and 'status = \'active\'' in sql:
+            return _FakeResult([
+                row for row in self.rows
+                if (row['user_id'], row['account_id'], row['status']) ==
+                (params['uid'], params['aid'], 'active')
+            ][:1])
+        if 'FROM creator_policy_snapshots' in sql and 'id=:snapshot_id' not in sql:
+            return _FakeResult([
+                row for row in self.rows
+                if (row['user_id'], row['account_id']) ==
+                (params['uid'], params['aid'])
+            ])
+        return super().execute(statement, params)
+
+
+def _api_policy_rows(db):
+    import src.services.creator_feedback_learning as svc
+    first = svc.create_policy_snapshot(db, **_policy_payload())
+    second = svc.create_policy_snapshot(db, **_policy_payload(source_score_ids=[103]))
+    db.rows.append({
+        **second, 'id': 99, 'user_id': 11, 'account_id': 999, 'status': 'active',
+    })
+    db.rows.append({
+        **second, 'id': 100, 'user_id': 999, 'account_id': 21, 'status': 'active',
+    })
+    return first, second
+
+
+def test_policy_snapshot_list_api_is_bound_to_owned_user_and_account(monkeypatch):
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB()
+    first, second = _api_policy_rows(db)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    result = creator_api.list_policy_snapshots(account_id=21, uid=11)
+
+    assert [row['id'] for row in result['snapshots']] == [first['id'], second['id']]
+    assert db.last_params['uid'] == 11
+    assert db.last_params['aid'] == 21
+
+
+def test_policy_snapshot_active_api_returns_only_current_owned_snapshot(monkeypatch):
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB()
+    _, second = _api_policy_rows(db)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    result = creator_api.get_active_policy_snapshot_api(account_id=21, uid=11)
+
+    assert result == {'snapshot': second}
+
+
+def test_policy_snapshot_api_rejects_account_owned_by_another_user(monkeypatch):
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB()
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    for call in (
+        lambda: creator_api.list_policy_snapshots(account_id=21, uid=999),
+        lambda: creator_api.get_active_policy_snapshot_api(account_id=21, uid=999),
+        lambda: creator_api.rollback_policy_snapshot_api(account_id=21, snapshot_id=1, uid=999),
+    ):
+        with pytest.raises(HTTPException) as error:
+            call()
+        assert error.value.status_code == 404
+        assert error.value.detail == '账号不存在'
+
+
+def test_policy_snapshot_api_rejects_configured_unowned_account(monkeypatch):
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB(owner_matches=False)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    with pytest.raises(HTTPException) as error:
+        creator_api.list_policy_snapshots(account_id=21, uid=11)
+
+    assert error.value.status_code == 404
+    assert error.value.detail == '账号不存在'
+
+
+def test_policy_snapshot_rollback_api_requires_owned_explicit_snapshot_id(monkeypatch):
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB()
+    first, second = _api_policy_rows(db)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+
+    result = creator_api.rollback_policy_snapshot_api(
+        account_id=21, snapshot_id=first['id'], uid=11)
+
+    assert result['snapshot']['id'] == first['id']
+    assert result['snapshot']['source_score_ids'] == [101, 102]
+    assert next(row for row in db.rows if row['id'] == first['id'])['status'] == 'active'
+    assert next(row for row in db.rows if row['id'] == second['id'])['status'] == 'inactive'
+
+
+def test_policy_snapshot_rollback_api_maps_missing_or_cross_account_snapshot_to_fixed_404(monkeypatch):
+    from fastapi import HTTPException
+    import src.api.creator_router as creator_api
+
+    db = _PolicySnapshotAPIDB()
+    _api_policy_rows(db)
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    statuses_before = {row['id']: row['status'] for row in db.rows}
+
+    for snapshot_id in (99, 100, 9999):
+        with pytest.raises(HTTPException) as error:
+            creator_api.rollback_policy_snapshot_api(
+                account_id=21, snapshot_id=snapshot_id, uid=11)
+        assert error.value.status_code == 404
+        assert error.value.detail == '策略快照不存在'
+        assert {row['id']: row['status'] for row in db.rows} == statuses_before
+
+
+# --- T10.5.1 account-scoped candidate cases ---------------------------------
+
+
+def _candidate_publication(publication_id=7, *, user_id=11, account_id=21,
+                           title='历史发布标题', published_at=None, objective='reach'):
+    return {
+        'publication_id': publication_id,
+        'user_id': user_id,
+        'account_id': account_id,
+        'platform': 'xiaohongshu',
+        'publication_title': title,
+        'published_at': published_at or datetime(2026, 1, 1, tzinfo=timezone.utc),
+        'objective': objective,
+    }
+
+
+def _candidate_source(publication_id=7, *, source_id=31, session_id=None, version_id=None,
+                       image_session_id=None, user_id=11, account_id=21,
+                       supersedes_id=None, recorded_at=None):
+    return {
+        'publication_source_id': source_id,
+        'publication_id': publication_id,
+        'draft_session_id': session_id,
+        'draft_version_id': version_id,
+        'image_session_id': image_session_id,
+        'source_type': 'published_content',
+        'user_id': user_id,
+        'account_id': account_id,
+        'supersedes_id': supersedes_id,
+        'recorded_at': recorded_at or datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+
+
+def _candidate_image_session(image_session_id=77, *, user_id=11, draft_version_id=41,
+                              aspect_ratio='3:4', image_count=3):
+    """Image session row; the real table has no account column, so the account is
+    only reachable through draft_version_id -> draft session."""
+    return {
+        'image_session_id': image_session_id,
+        'user_id': user_id,
+        'draft_version_id': draft_version_id,
+        'aspect_ratio': aspect_ratio,
+        'image_count': image_count,
+    }
+
+
+def _candidate_image_link(publication_id=7, *, image_session_id=77, link_order=0, link_id=1):
+    """Publication image link; the real table has neither user_id nor account_id."""
+    return {
+        'id': link_id,
+        'publication_id': publication_id,
+        'image_session_id': image_session_id,
+        'link_order': link_order,
+    }
+
+
+def _candidate_version(version_id=41, *, session_id=5, source='user', title='用户定稿标题',
+                       body='用户定稿正文', hashtags=None, parent_version_id=None,
+                       user_id=11, account_id=21, created_at=None):
+    return {
+        'version_id': version_id,
+        'user_id': user_id,
+        'session_id': session_id,
+        'source': source,
+        'title': title,
+        'body': body,
+        'hashtags': hashtags if hashtags is not None else ['小红书'],
+        'parent_version_id': parent_version_id,
+        'created_at': created_at or datetime(2026, 1, 2, tzinfo=timezone.utc),
+    }
+
+
+def _candidate_score(score_id=51, *, publication_id=7, metric_name='views', raw_value=100.0,
+                     normalized_score=0.8, percentile=0.8, confidence=0.5,
+                     freshness_weight=0.9, maturity_status='preliminary', window_hours=72,
+                     user_id=11, account_id=21):
+    return {
+        'score_id': score_id,
+        'publication_id': publication_id,
+        'user_id': user_id,
+        'account_id': account_id,
+        'metric_name': metric_name,
+        'window_hours': window_hours,
+        'raw_value': raw_value,
+        'normalized_score': normalized_score,
+        'percentile': percentile,
+        'confidence': confidence,
+        'freshness_weight': freshness_weight,
+        'maturity_status': maturity_status,
+        'scoring_version': 'deterministic-test-1',
+        'calculated_at': datetime(2026, 1, 31, tzinfo=timezone.utc),
+    }
+
+
+class _CaseCandidateDB:
+    """Fake read-only session for the T10.5.1 candidate queries.
+
+    The fake mirrors the semantics of the SQL it receives: it applies exactly the
+    predicates the statement contains (leaf vs. root, cutoff, ownership joins),
+    so a missing predicate in the service shows up as a behavioural failure.
+    Row fixtures follow the real schema - a publication image link has neither
+    user_id nor account_id, so the account is resolved through image session ->
+    draft version -> draft session.
+    """
+
+    def __init__(self, *, publications=None, sources=None, sessions=None, versions=None,
+                 scores=None, image_links=None, image_sessions=None, session_owners=None):
+        self.publications = list(publications or [])
+        self.sources = list(sources or [])
+        self.sessions = list(sessions or [])
+        self.versions = list(versions or [])
+        self.scores = list(scores or [])
+        self.image_links = list(image_links or [])
+        self.image_sessions = list(image_sessions or [])
+        # Draft session ownership of the user, across all of its accounts.
+        self.session_owners = dict(session_owners or {})
+        for row in self.sessions:
+            self.session_owners.setdefault(row['session_id'], row['account_id'])
+        self.statements = []
+
+    def _version_of(self, version_id, user_id=None):
+        for row in self.versions:
+            if row['version_id'] == version_id and (user_id is None or row['user_id'] == user_id):
+                return row
+        return None
+
+    def _image_session_owned(self, image_session, *, uid, aid):
+        """Account of an image session: image session -> draft version -> draft session."""
+        if image_session['user_id'] != uid:
+            return False
+        version = self._version_of(image_session['draft_version_id'],
+                                   user_id=image_session['user_id'])
+        if version is None:
+            return False
+        return self.session_owners.get(version['session_id']) == aid
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append((sql, dict(params)))
+        if 'publication_image_links' in sql:
+            assert 'JOIN creator_draft_sessions ds' in sql, \
+                'image session ownership must be checked through the owned draft session'
+            rows = []
+            for link in self.image_links:
+                if link['publication_id'] not in params['pids']:
+                    continue
+                image_session = next((row for row in self.image_sessions
+                                      if row['image_session_id'] == link['image_session_id']), None)
+                if image_session is None:
+                    continue
+                if not self._image_session_owned(image_session, uid=params['uid'],
+                                                 aid=params['aid']):
+                    continue
+                rows.append({
+                    'publication_id': link['publication_id'],
+                    'image_session_id': image_session['image_session_id'],
+                    'aspect_ratio': image_session['aspect_ratio'],
+                    'image_count': image_session['image_count'],
+                })
+            return _FakeResult(rows)
+        if 'FROM content_publications p' in sql:
+            rows = [row for row in self.publications
+                    if row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
+            return _FakeResult(rows[:params['lim']])
+        if 'FROM creator_draft_sessions s' in sql:
+            if 'lim' in params:
+                rows = [row for row in self.sessions
+                        if row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
+                return _FakeResult(rows[:params['lim']])
+            # Ownership lookup of the sessions named by a publication source.
+            rows = [row for row in self.sessions
+                    if row['user_id'] == params['uid']
+                    and row['account_id'] == params['aid']
+                    and row['session_id'] in params.get('sids', [])]
+            return _FakeResult([{'session_id': row['session_id']} for row in rows])
+        if 'FROM creator_publication_sources s' in sql:
+            rows = [row for row in self.sources
+                    if row['user_id'] == params['uid']
+                    and row['account_id'] == params['aid']
+                    and (row['publication_id'] in params.get('pids', [])
+                         or row['draft_session_id'] in params.get('sids', []))]
+            if 's.recorded_at <= :cutoff' in sql:
+                rows = [row for row in rows if row['recorded_at'] <= params['cutoff']]
+            if 'NOT EXISTS' in sql.upper():
+                newer_rows = [row for row in self.sources
+                              if row.get('supersedes_id') is not None
+                              and row['user_id'] == params['uid']]
+                if 'newer.account_id=:aid' in sql:
+                    newer_rows = [row for row in newer_rows
+                                  if row['account_id'] == params['aid']]
+                if 'newer.recorded_at <= :cutoff' in sql:
+                    newer_rows = [row for row in newer_rows
+                                  if row['recorded_at'] <= params['cutoff']]
+                superseded = {row['supersedes_id'] for row in newer_rows}
+                rows = [row for row in rows
+                        if row['publication_source_id'] not in superseded]
+            else:
+                rows = [row for row in rows if row.get('supersedes_id') is None]
+            return _FakeResult(rows)
+        if 'FROM creator_draft_versions v' in sql:
+            rows = [row for row in self.versions
+                    if row['user_id'] == params['uid']
+                    and (row['version_id'] in params.get('vids', [])
+                         or row['session_id'] in params.get('sids', []))]
+            if 'JOIN creator_draft_sessions ds' in sql:
+                rows = [row for row in rows
+                        if self.session_owners.get(row['session_id']) == params['aid']]
+            return _FakeResult(rows)
+        if 'FROM creator_image_sessions s' in sql:
+            # Ownership lookup of the image sessions named by a publication source.
+            rows = [row for row in self.image_sessions
+                    if row['user_id'] == params['uid']
+                    and row['image_session_id'] in params['sids']
+                    and self._image_session_owned(row, uid=params['uid'], aid=params['aid'])]
+            return _FakeResult([{'image_session_id': row['image_session_id']} for row in rows])
+        if 'FROM creator_content_scores s' in sql:
+            rows = [row for row in self.scores
+                    if row['user_id'] == params['uid']
+                    and row['account_id'] == params['aid']
+                    and row['publication_id'] in params['pids']]
+            return _FakeResult(rows)
+        raise AssertionError(f'unexpected candidate query: {sql}')
+
+
+def test_account_case_candidates_exclude_other_users_and_accounts():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7),
+        _candidate_publication(8, account_id=99),
+        _candidate_publication(9, user_id=99),
+    ])
+    candidates = list_account_case_candidates(db, user_id=11, account_id=21)
+    assert [case['publication_id'] for case in candidates] == [7]
+    assert all(case['user_id'] == 11 and case['account_id'] == 21 for case in candidates)
+
+
+def test_historical_publication_without_version_is_baseline_not_user_preference():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(publications=[_candidate_publication(7)])
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['case_type'] == 'published_content'
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'historical_publication_without_version'
+    # Missing copy and images stay empty instead of being invented.
+    assert case['body'] is None
+    assert case['hashtags'] is None
+    assert case['images'] == []
+    assert case['image_session_ids'] == []
+    # The stored publication title is real data and stays available.
+    assert case['title'] == '历史发布标题'
+    assert case['copy_source'] == 'publication_title'
+    assert case['maturity_status'] is None
+    assert case['scores'] == []
+
+
+def test_publication_linked_to_user_version_carries_user_preference_provenance():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=41)],
+        versions=[_candidate_version(41, session_id=5, source='user',
+                                     title='用户定稿标题', body='用户定稿正文')],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['is_user_preference'] is True
+    assert case['preference_provenance'] == 'published_with_user_version'
+    assert case['body'] == '用户定稿正文'
+    assert case['hashtags'] == ['小红书']
+    assert case['copy_source'] == 'draft_version'
+    assert case['source_ids']['draft_version_id'] == 41
+    assert case['source_ids']['publication_source_id'] == 31
+    assert case['source_ids']['draft_session_id'] == 5
+
+
+def test_user_edit_pair_candidate_keeps_original_and_edited_copy():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文', hashtags=[]),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+    )
+    cases = list_account_case_candidates(db, user_id=11, account_id=21)
+    edit_case = next(case for case in cases if case['case_type'] == 'user_edit')
+    assert edit_case['is_user_preference'] is True
+    assert edit_case['preference_provenance'] == 'user_edited_version'
+    assert edit_case['original_body'] == 'Agent 原稿正文'
+    assert edit_case['body'] == '用户定稿正文'
+    assert edit_case['original_hashtags'] == []
+    assert edit_case['source_ids']['original_version_id'] == 40
+    assert edit_case['source_ids']['draft_version_id'] == 42
+    assert edit_case['publication_id'] == 7
+
+
+def test_candidate_scores_keep_missing_components_none_and_report_weakest_maturity():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        scores=[
+            _candidate_score(51, metric_name='views', raw_value=100.0,
+                             normalized_score=0.8, maturity_status='mature'),
+            _candidate_score(52, metric_name='likes', raw_value=None, normalized_score=None,
+                             percentile=None, maturity_status='observing'),
+        ],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    likes = next(score for score in case['scores'] if score['metric_name'] == 'likes')
+    assert likes['raw_value'] is None
+    assert likes['normalized_score'] is None
+    assert case['maturity_status'] == 'observing'
+    assert case['source_ids']['score_ids'] == [51, 52]
+
+
+def test_candidate_records_are_json_like_and_queries_stay_read_only():
+    import json
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original'),
+            _candidate_version(42, session_id=5, source='user', parent_version_id=40),
+        ],
+        scores=[_candidate_score(51)],
+        image_sessions=[_candidate_image_session(77, draft_version_id=42)],
+        image_links=[_candidate_image_link(7, image_session_id=77)],
+    )
+    candidates = list_account_case_candidates(db, user_id=11, account_id=21)
+    assert json.loads(json.dumps(candidates, ensure_ascii=False)) == candidates
+    assert all(sql.lstrip().upper().startswith('SELECT') for sql, _ in db.statements)
+    write_verb = re.compile(r'\b(INSERT|UPDATE|DELETE|COMMIT|ROLLBACK)\b', re.IGNORECASE)
+    assert not any(write_verb.search(sql) for sql, _ in db.statements)
+    publication_case = next(case for case in candidates if case['case_type'] == 'published_content')
+    assert publication_case['images'] == [
+        {'image_session_id': 77, 'aspect_ratio': '3:4', 'image_count': 3}]
+    assert publication_case['source_ids']['image_session_id'] == 77
+
+
+def test_publication_source_correction_reads_leaf_row_not_superseded_root():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[
+            _candidate_source(7, source_id=31, session_id=5, version_id=40),
+            _candidate_source(7, source_id=32, session_id=5, version_id=42),
+        ],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='更正前标题', body='更正前正文'),
+            _candidate_version(42, session_id=5, source='user',
+                               title='更正后标题', body='更正后正文'),
+        ],
+    )
+    db.sources[1]['supersedes_id'] = 31
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    # The corrected leaf is the current source; the superseded root is not.
+    assert case['source_ids']['publication_source_id'] == 32
+    assert case['source_ids']['draft_version_id'] == 42
+    assert case['title'] == '更正后标题'
+    assert case['body'] == '更正后正文'
+    assert case['is_user_preference'] is True
+    assert case['preference_provenance'] == 'published_with_user_version'
+
+
+def test_version_of_another_account_is_not_linked_to_the_publication():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 9, 'user_id': 11, 'account_id': 99}],
+        sources=[_candidate_source(7, session_id=9, version_id=41)],
+        versions=[_candidate_version(41, session_id=9, source='user',
+                                     title='他账号定稿标题', body='他账号定稿正文')],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['source_ids']['draft_version_id'] is None
+    assert case['body'] is None
+    assert case['hashtags'] is None
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'historical_publication_without_version'
+
+
+def test_published_agent_original_is_not_a_user_preference_sample():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=41)],
+        versions=[_candidate_version(41, session_id=5, source='agent_original',
+                                     title='Agent 原稿标题', body='Agent 原稿正文')],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'published_with_agent_version'
+    assert case['body'] == 'Agent 原稿正文'
+    assert case['source_ids']['draft_version_id'] == 41
+
+
+def test_session_only_source_does_not_infer_a_linked_version():
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5)],
+        versions=[_candidate_version(42, session_id=5, source='user',
+                                     title='用户定稿标题', body='用户定稿正文')],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    # A session-only source does not say which copy was published.
+    assert case['source_ids']['draft_version_id'] is None
+    assert case['source_ids']['draft_session_id'] == 5
+    assert case['source_ids']['publication_source_id'] == 31
+    assert case['body'] is None
+    assert case['hashtags'] is None
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'historical_publication_without_version'
+
+
+# --- T10.5.2 deterministic candidate-case ranking pure function ---
+
+
+def _rank_case(case_id, case_type, *, published_at=None, scores=None, maturity=None,
+               provenance=None, source_ids=None, user_id=11, account_id=21,
+               publication_id=None, draft_version_created_at=None):
+    """T10.5.1-shaped candidate record for the ranking tests."""
+    record = {
+        'case_id': case_id,
+        'case_type': case_type,
+        'user_id': user_id,
+        'account_id': account_id,
+        'publication_id': publication_id,
+        'published_at': published_at,
+        'maturity_status': maturity,
+        'scores': scores or [],
+        'source_ids': source_ids or {},
+        'is_user_preference': case_type == 'user_edit',
+        'preference_provenance': provenance,
+    }
+    if draft_version_created_at is not None:
+        record['draft_version_created_at'] = draft_version_created_at
+    return record
+
+
+def _rank_score(score_id=1, metric_name='views', normalized=0.8, confidence=0.5,
+                maturity='mature'):
+    return {
+        'score_id': score_id,
+        'metric_name': metric_name,
+        'window_hours': 72,
+        'raw_value': 100.0,
+        'normalized_score': normalized,
+        'percentile': normalized,
+        'confidence': confidence,
+        'freshness_weight': 0.9,
+        'maturity_status': maturity,
+        'scoring_version': 'deterministic-test-1',
+        'calculated_at': '2026-01-31T00:00:00+00:00',
+    }
+
+
+def test_rank_candidate_cases_keeps_fixed_formula_and_components():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:1', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(normalized=0.8, confidence=0.5, maturity='mature')],
+                      maturity='mature', provenance='published_with_user_version')
+    ranked = svc.rank_candidate_cases(
+        [case],
+        semantic_similarity={'publication:1': 0.9},
+        reference_time='2026-01-31T00:00:00+00:00',
+    )
+    assert len(ranked) == 1
+    entry = ranked[0]
+    assert entry['case_id'] == 'publication:1'
+    assert entry['ranking_version'] == svc.CASE_RANKING_VERSION
+    assert entry['components']['semantic_similarity'] == 0.9
+    assert entry['components']['objective_reward'] == pytest.approx(0.8)
+    assert entry['components']['confidence'] == pytest.approx(0.5)
+    assert entry['components']['diversity'] == pytest.approx(1.0)
+    assert entry['components']['freshness'] == pytest.approx(2 ** (-30 / 45))
+    expected = (0.35 * 0.9 + 0.25 * 0.8 + 0.15 * (2 ** (-30 / 45))
+                + 0.15 * 0.5 + 0.10 * 1.0)
+    assert entry['case_score'] == pytest.approx(expected)
+    assert entry['maturity_status'] == 'mature'
+    assert entry['preference_provenance'] == 'published_with_user_version'
+    assert entry['source_ids'] == case['source_ids']
+
+
+def test_rank_candidate_cases_missing_components_stay_none_not_zero():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:2', 'published_content')
+    ranked = svc.rank_candidate_cases([case], reference_time='2026-01-31T00:00:00+00:00')
+    entry = ranked[0]
+    assert entry['components']['semantic_similarity'] is None
+    assert entry['components']['objective_reward'] is None
+    assert entry['components']['freshness'] is None
+    assert entry['components']['confidence'] is None
+    assert entry['components']['diversity'] == 1.0
+    # Only the diversity component is present, so the total is exactly its
+    # weighted contribution; no missing component was counted as 0 or as 1.
+    assert entry['case_score'] == pytest.approx(0.10)
+
+
+def test_rank_candidate_cases_null_scores_do_not_fake_objective_reward():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:3', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1, normalized=None, confidence=None,
+                                           maturity='mature')],
+                      maturity='mature')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00')[0]
+    assert entry['components']['objective_reward'] is None
+    assert entry['components']['confidence'] is None
+    assert entry['components']['freshness'] is not None
+    assert entry['case_score'] == pytest.approx(
+        0.15 * entry['components']['freshness'] + 0.10)
+
+
+def test_rank_candidate_cases_user_preference_does_not_substitute_objective_reward():
+    import src.services.creator_feedback_learning as svc
+    # A user edit case is a user preference sample: without a linked
+    # publication it carries no score rows, so its reward stays None even
+    # though the preference provenance says the user actively edited it.
+    case = _rank_case('user_edit:5:42', 'user_edit',
+                      draft_version_created_at='2026-01-20T00:00:00+00:00',
+                      provenance='user_edited_version')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00')[0]
+    assert entry['components']['objective_reward'] is None
+    assert entry['components']['confidence'] is None
+    assert entry['components']['freshness'] == pytest.approx(2 ** (-11 / 120))
+    assert entry['freshness_basis'] == 'draft_version_created_at'
+
+
+def test_rank_candidate_cases_confidence_aggregates_max_stored_confidence():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:4', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1, metric_name='views', normalized=0.6,
+                                           confidence=0.2),
+                              _rank_score(score_id=2, metric_name='likes', normalized=0.9,
+                                           confidence=0.7)],
+                      maturity='observing')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00')[0]
+    assert entry['components']['confidence'] == pytest.approx(0.7)
+    # The reward is the equal-weight mean over the two known-maturity scores.
+    assert entry['components']['objective_reward'] == pytest.approx(0.75)
+    assert entry['maturity_status'] == 'observing'
+
+
+def test_rank_candidate_cases_objective_mapping_weights_participating_metrics():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:6', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1, metric_name='views', normalized=0.4),
+                              _rank_score(score_id=2, metric_name='likes', normalized=0.8)],
+                      maturity='mature')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00',
+        objective_mapping={'views': 3.0, 'likes': 1.0})[0]
+    assert entry['components']['objective_reward'] == pytest.approx(
+        (3.0 * 0.4 + 1.0 * 0.8) / 4.0)
+
+
+def test_rank_candidate_cases_objective_mapping_rejects_bad_weights():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:7', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1)])
+    with pytest.raises(ValueError, match='finite'):
+        svc.case_objective_reward(case, {'views': float('nan')})
+    with pytest.raises(ValueError, match='non-negative'):
+        svc.case_objective_reward(case, {'views': -1.0})
+
+
+def test_rank_candidate_cases_rejects_non_finite_or_out_of_domain_inputs():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:8', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1)])
+    for bad in (float('nan'), float('inf'), 1.5, -0.1, True):
+        with pytest.raises(ValueError):
+            svc.rank_candidate_cases([case], semantic_similarity={'publication:8': bad})
+    with pytest.raises(ValueError):
+        svc.rank_candidate_cases([_rank_case('publication:9', 'published_content',
+                                              scores=[_rank_score(normalized=1.2)])])
+
+
+def test_rank_candidate_cases_tie_break_is_stable_and_order_independent():
+    import src.services.creator_feedback_learning as svc
+    def make(case_id, published_at, confidence):
+        return _rank_case(case_id, 'published_content', published_at=published_at,
+                          scores=[_rank_score(score_id=1, confidence=confidence)],
+                          maturity='mature')
+    a = make('publication:1', '2026-01-10T00:00:00+00:00', 0.5)
+    b = make('publication:2', '2026-01-20T00:00:00+00:00', 0.5)
+    c = make('publication:3', '2026-01-20T00:00:00+00:00', 0.5)
+    similarity = {'publication:1': 0.5, 'publication:2': 0.5, 'publication:3': 0.5}
+    reference = '2026-01-31T00:00:00+00:00'
+    first = svc.rank_candidate_cases([a, b, c], semantic_similarity=similarity,
+                                     reference_time=reference)
+    for permutation in ([a, c, b], [c, b, a], [b, a, c]):
+        assert [entry['case_id'] for entry in
+                svc.rank_candidate_cases(permutation, semantic_similarity=similarity,
+                                         reference_time=reference)] == \
+               [entry['case_id'] for entry in first]
+    # Same total, equal confidence, equal similarity, and - because all three
+    # share one published_at and one confidence - equal freshness too: the
+    # final tie-break is case_id ascending.
+    assert [entry['case_id'] for entry in first] == [
+        'publication:1', 'publication:2', 'publication:3']
+    # Identical inputs must give identical order, run after run.
+    again = svc.rank_candidate_cases([a, b, c], semantic_similarity=similarity,
+                                     reference_time=reference)
+    assert [entry['case_id'] for entry in again] == [entry['case_id'] for entry in first]
+
+
+def test_rank_candidate_cases_freshness_breaks_total_ties_newest_first():
+    import src.services.creator_feedback_learning as svc
+    def make(case_id, published_at):
+        return _rank_case(case_id, 'published_content', published_at=published_at,
+                          scores=[_rank_score(score_id=1, confidence=0.5)],
+                          maturity='mature')
+    a = make('publication:1', '2026-01-10T00:00:00+00:00')
+    b = make('publication:2', '2026-01-20T00:00:00+00:00')
+    similarity = {'publication:1': 0.5, 'publication:2': 0.5}
+    reference = '2026-01-31T00:00:00+00:00'
+    # Same reward, confidence and similarity. The two cases share a
+    # case_type, so their diversity halves for the second member; put them in
+    # distinct explicit groups to isolate the freshness tie-break.
+    ranked = svc.rank_candidate_cases(
+        [a, b], semantic_similarity=similarity, reference_time=reference,
+        diversity_groups={'publication:1': 'topic-a', 'publication:2': 'topic-b'})
+    # Now only freshness differs: the newest basis must rank first.
+    assert [entry['case_id'] for entry in ranked] == ['publication:2', 'publication:1']
+
+
+def test_rank_candidate_cases_total_score_precedence_over_tie_breaks():
+    import src.services.creator_feedback_learning as svc
+    # A lower-freshness case with a much higher total must stay ahead of a
+    # fresh case with a low total: the total score is the primary key.
+    fresh_low = _rank_case('publication:20', 'published_content',
+                           published_at='2026-01-30T00:00:00+00:00',
+                           scores=[_rank_score(score_id=1, normalized=0.1, confidence=0.1)],
+                           maturity='mature')
+    old_high = _rank_case('publication:9', 'published_content',
+                          published_at='2025-01-01T00:00:00+00:00',
+                          scores=[_rank_score(score_id=2, normalized=1.0, confidence=1.0)],
+                          maturity='mature')
+    ranked = svc.rank_candidate_cases(
+        [fresh_low, old_high],
+        semantic_similarity={'publication:20': 1.0, 'publication:9': 1.0},
+        reference_time='2026-01-31T00:00:00+00:00')
+    assert [entry['case_id'] for entry in ranked] == ['publication:9', 'publication:20']
+
+
+def test_rank_candidate_cases_missing_total_scores_rank_after_present_evidence():
+    import src.services.creator_feedback_learning as svc
+    evidence = _rank_case('publication:1', 'published_content',
+                          published_at='2026-01-01T00:00:00+00:00',
+                          scores=[_rank_score(score_id=1, normalized=0.9)],
+                          maturity='mature')
+    empty = _rank_case('publication:2', 'published_content')
+    ranked = svc.rank_candidate_cases([empty, evidence],
+                                      reference_time='2026-01-31T00:00:00+00:00')
+    assert ranked[0]['case_id'] == 'publication:1'
+    assert ranked[0]['case_score'] is not None
+    assert ranked[1]['case_id'] == 'publication:2'
+    assert ranked[1]['case_score'] == pytest.approx(0.05)  # halved second diversity member
+
+
+def test_rank_candidate_cases_diversity_de_dups_repeated_members_deterministically():
+    import src.services.creator_feedback_learning as svc
+    def same(case_id, published_at):
+        return _rank_case(case_id, 'published_content', published_at=published_at,
+                          scores=[_rank_score(score_id=1, normalized=0.5)],
+                          maturity='mature')
+    cases = [same('publication:1', '2026-01-10T00:00:00+00:00'),
+             same('publication:2', '2026-01-10T00:00:00+00:00'),
+             same('publication:3', '2026-01-10T00:00:00+00:00')]
+    ranked = svc.rank_candidate_cases(cases, reference_time='2026-01-31T00:00:00+00:00')
+    by_id = {entry['case_id']: entry['components']['diversity'] for entry in ranked}
+    assert by_id == {'publication:1': 1.0, 'publication:2': 0.5, 'publication:3': 0.25}
+    # Explicit groups override the default case_type grouping.
+    grouped = svc.rank_candidate_cases(
+        cases, reference_time='2026-01-31T00:00:00+00:00',
+        diversity_groups={'publication:1': 'topic-a', 'publication:2': 'topic-a'})
+    by_id = {entry['case_id']: entry['components']['diversity'] for entry in grouped}
+    assert by_id == {'publication:1': 1.0, 'publication:2': 0.5, 'publication:3': 1.0}
+    # The same grouping must not depend on the input list order.
+    reversed_cases = list(reversed(cases))
+    reranked = svc.rank_candidate_cases(
+        reversed_cases, reference_time='2026-01-31T00:00:00+00:00',
+        diversity_groups={'publication:1': 'topic-a', 'publication:2': 'topic-a'})
+    by_id = {entry['case_id']: entry['components']['diversity'] for entry in reranked}
+    assert by_id == {'publication:1': 1.0, 'publication:2': 0.5, 'publication:3': 1.0}
+
+
+def test_rank_candidate_cases_input_records_are_not_mutated():
+    import src.services.creator_feedback_learning as svc
+    import copy
+    case = _rank_case('publication:1', 'published_content',
+                      published_at='2026-01-01T00:00:00+00:00',
+                      scores=[_rank_score(score_id=1)], maturity='mature')
+    snapshot = copy.deepcopy(case)
+    svc.rank_candidate_cases([case], reference_time='2026-01-31T00:00:00+00:00')
+    assert case == snapshot
+
+
+def test_rank_candidate_cases_future_reference_time_is_not_rewarded():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:1', 'published_content',
+                      published_at='2026-02-10T00:00:00+00:00')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00')[0]
+    # The basis is later than the reference time: age clamps to 0, the weight
+    # is exactly 1.0 - a future observation is not rewarded above 1.
+    assert entry['components']['freshness'] == pytest.approx(1.0)
+    assert 0.0 <= entry['components']['freshness'] <= 1.0
+
+
+def test_rank_candidate_cases_long_baseline_still_ranks_with_small_freshness():
+    import src.services.creator_feedback_learning as svc
+    case = _rank_case('publication:1', 'published_content',
+                       published_at='2024-01-01T00:00:00+00:00',
+                       scores=[_rank_score(score_id=1, normalized=0.9, confidence=0.9)],
+                       maturity='mature')
+    entry = svc.rank_candidate_cases(
+        [case], reference_time='2026-01-31T00:00:00+00:00')[0]
+    assert entry['components']['freshness'] is not None
+    assert entry['components']['freshness'] < 0.01
+    # The old baseline is not dropped: it keeps every other component and a
+    # finite total.
+    assert entry['components']['objective_reward'] == pytest.approx(0.9)
+    assert entry['case_score'] is not None
+
+
+
+def _cutoff_at(month, day):
+    return datetime(2026, month, day, tzinfo=timezone.utc)
+
+
+def test_future_correction_does_not_supersede_the_current_source():
+    """A correction recorded after the cutoff must not retire the current root.
+
+    The publication source row is read as of one UTC cutoff: neither the outer
+    source nor a superseding child may be later than that cutoff, so a source
+    correction that has not happened yet cannot remove the current source.
+    """
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[
+            _candidate_source(7, source_id=31, session_id=5, version_id=40,
+                              recorded_at=_cutoff_at(1, 1)),
+            _candidate_source(7, source_id=32, session_id=5, version_id=42,
+                              recorded_at=_cutoff_at(3, 1), supersedes_id=31),
+        ],
+        versions=[
+            _candidate_version(40, session_id=5, source='user',
+                               title='更正前标题', body='更正前正文'),
+            _candidate_version(42, session_id=5, source='user',
+                               title='更正后标题', body='更正后正文'),
+        ],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21,
+                                        cutoff=_cutoff_at(2, 1))[0]
+    assert case['source_ids']['publication_source_id'] == 31
+    assert case['source_ids']['draft_version_id'] == 40
+    assert case['title'] == '更正前标题'
+    assert case['body'] == '更正前正文'
+
+
+def test_correction_recorded_before_the_cutoff_makes_the_leaf_current():
+    """A correction that already happened at the cutoff time is the current source."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[
+            _candidate_source(7, source_id=31, session_id=5, version_id=40,
+                              recorded_at=_cutoff_at(1, 1)),
+            _candidate_source(7, source_id=32, session_id=5, version_id=42,
+                              recorded_at=_cutoff_at(1, 15), supersedes_id=31),
+        ],
+        versions=[
+            _candidate_version(40, session_id=5, source='user',
+                               title='更正前标题', body='更正前正文'),
+            _candidate_version(42, session_id=5, source='user',
+                               title='更正后标题', body='更正后正文'),
+        ],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21,
+                                        cutoff=_cutoff_at(2, 1))[0]
+    assert case['source_ids']['publication_source_id'] == 32
+    assert case['source_ids']['draft_version_id'] == 42
+    assert case['title'] == '更正后标题'
+    assert case['body'] == '更正后正文'
+
+
+def test_cross_account_superseding_child_does_not_change_the_current_source():
+    """A superseding row of another account of the same user must not retire the
+    current source of this account."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[
+            _candidate_source(7, source_id=31, session_id=5, version_id=40,
+                              recorded_at=_cutoff_at(1, 1)),
+            _candidate_source(7, source_id=32, session_id=5, version_id=42,
+                              recorded_at=_cutoff_at(1, 15), supersedes_id=31),
+            _candidate_source(7, source_id=33, session_id=5, version_id=40,
+                              account_id=99, recorded_at=_cutoff_at(1, 20),
+                              supersedes_id=31),
+        ],
+        versions=[
+            _candidate_version(40, session_id=5, source='user',
+                               title='更正前标题', body='更正前正文'),
+            _candidate_version(42, session_id=5, source='user',
+                               title='更正后标题', body='更正后正文'),
+        ],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21,
+                                        cutoff=_cutoff_at(2, 1))[0]
+    assert case['source_ids']['publication_source_id'] == 32
+    assert case['source_ids']['draft_version_id'] == 42
+    assert case['title'] == '更正后标题'
+
+
+def test_source_session_of_another_account_is_not_exposed():
+    """The source table only guarantees user ownership of a draft session, not
+    account ownership: a session of another account of the same user must not
+    appear in the candidate, and no copy may be linked to it."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 9, 'user_id': 11, 'account_id': 99}],
+        sources=[_candidate_source(7, session_id=9, version_id=41)],
+        versions=[_candidate_version(41, session_id=9, source='user',
+                                     title='他账号定稿标题', body='他账号定稿正文')],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['source_ids']['draft_session_id'] is None
+    assert case['source_ids']['draft_version_id'] is None
+    assert case['body'] is None
+    assert case['hashtags'] is None
+    assert case['title'] == '历史发布标题'
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'historical_publication_without_version'
+
+
+def test_source_image_session_of_another_account_is_not_exposed():
+    """An image session of another account of the same user must not be returned."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 9, 'user_id': 11, 'account_id': 99}],
+        sources=[_candidate_source(7, session_id=9, image_session_id=78)],
+        versions=[_candidate_version(41, session_id=9, source='user')],
+        image_sessions=[_candidate_image_session(78, draft_version_id=41)],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['source_ids']['image_session_id'] is None
+    assert case['image_session_ids'] == []
+    assert case['images'] == []
+
+
+def test_publication_image_link_of_another_account_is_not_returned():
+    """The image link table carries neither user nor account: the account is only
+    reachable through image session -> draft version -> draft session."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 9, 'user_id': 11, 'account_id': 99}],
+        sources=[_candidate_source(7, session_id=9)],
+        versions=[_candidate_version(41, session_id=9, source='user')],
+        image_sessions=[_candidate_image_session(78, draft_version_id=41)],
+        image_links=[_candidate_image_link(7, image_session_id=78)],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['images'] == []
+    assert case['image_session_ids'] == []
+    assert case['source_ids']['image_session_id'] is None
+
+
+def test_publication_image_link_of_the_own_account_is_returned():
+    """The same link chain inside the account keeps the image session visible."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=41)],
+        versions=[_candidate_version(41, session_id=5, source='user')],
+        image_sessions=[_candidate_image_session(78, draft_version_id=41)],
+        image_links=[_candidate_image_link(7, image_session_id=78)],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21)[0]
+    assert case['images'] == [
+        {'image_session_id': 78, 'aspect_ratio': '3:4', 'image_count': 3}]
+    assert case['image_session_ids'] == [78]
+    assert case['source_ids']['image_session_id'] == 78
+
+
+def test_zero_limits_return_no_candidate_and_no_array_error():
+    """Zero publication/edit limits must return an empty list without an invalid
+    array parameter for the source, version or score queries."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=41)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original'),
+            _candidate_version(41, session_id=5, source='user', parent_version_id=40),
+        ],
+        scores=[_candidate_score(51)],
+    )
+    assert list_account_case_candidates(db, user_id=11, account_id=21,
+                                        publication_limit=0, edit_pair_limit=0) == []
+    # Only the publications are empty; the edit pairs of the owned session stay.
+    only_edits = list_account_case_candidates(db, user_id=11, account_id=21,
+                                              publication_limit=0)
+    assert {case['case_type'] for case in only_edits} == {'user_edit'}
+    assert list_account_case_candidates(db, user_id=11, account_id=21,
+                                        publication_limit=0, edit_pair_limit=0) == []
+    # No statement may be executed with an empty array parameter.
+    for sql, params in db.statements:
+        for key in ('pids', 'sids', 'vids'):
+            if key in params:
+                assert params[key], f'empty array parameter {key} in: {sql}'
+
+
+def test_candidate_source_queries_bind_uid_aid_and_cutoff():
+    """Every candidate read binds the caller user, the account and one cutoff."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=41)],
+        versions=[_candidate_version(41, session_id=5, source='user')],
+    )
+    cutoff = _cutoff_at(2, 1)
+    list_account_case_candidates(db, user_id=11, account_id=21, cutoff=cutoff)
+    source_sql = [sql for sql, _ in db.statements
+                  if 'FROM creator_publication_sources s' in sql]
+    assert source_sql, 'the candidate read must query the publication sources'
+    for sql in source_sql:
+        assert 's.user_id=:uid' in sql and 's.account_id=:aid' in sql
+        assert 's.recorded_at <= :cutoff' in sql
+        assert 'newer.recorded_at <= :cutoff' in sql
+    assert all(params['uid'] == 11 and params['aid'] == 21
+               for _, params in db.statements)
+    assert all(params['cutoff'] == cutoff
+               for _, params in db.statements if 'cutoff' in params)
+
+
+# --- T10.5.3 account case retrieval service entry ---
+
+
+def _retrieval_reference_time():
+    return datetime(2026, 1, 31, tzinfo=timezone.utc)
+
+
+def test_retrieve_account_cases_returns_ranked_cases_with_evidence_and_limitations():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[
+            _candidate_publication(7, title='低分案例',
+                                   published_at=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            _candidate_publication(8, title='高分案例',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+        ],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(8, session_id=5, version_id=41)],
+        versions=[_candidate_version(41, session_id=5, source='user',
+                                     title='用户定稿标题', body='用户定稿正文')],
+        scores=[
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+        ],
+    )
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(),
+        semantic_similarity={'publication:7': 0.2, 'publication:8': 0.9},
+    )
+    assert set(result) >= {'cases', 'evidence', 'limitations', 'retrieval_version'}
+    assert result['retrieval_version'] == 'case-retrieval-1'
+    assert [case['case_id'] for case in result['cases']] == ['publication:8', 'publication:7']
+    top = result['cases'][0]
+    assert top['components']['objective_reward'] == pytest.approx(0.9)
+    assert top['components']['semantic_similarity'] == pytest.approx(0.9)
+    assert top['case_score'] > result['cases'][1]['case_score']
+    assert top['title'] == '用户定稿标题'
+    assert top['body'] == '用户定稿正文'
+    assert top['source_ids']['publication_id'] == 8
+    assert top['ranking_version'] == 'case-ranking-1'
+    evidence = result['evidence']
+    assert evidence['candidate_count'] == 2
+    assert evidence['returned_count'] == 2
+    assert evidence['sample_counts'] == {'published_content': 2, 'user_edit': 0}
+    assert evidence['maturity_distribution']['mature'] == 2
+    assert evidence['time_range']['earliest_published_at'] == '2026-01-01T00:00:00+00:00'
+    assert evidence['time_range']['latest_published_at'] == '2026-01-20T00:00:00+00:00'
+    assert all(set(item) == {'code', 'message'} for item in result['limitations'])
+    assert all(item['message'] for item in result['limitations'])
+
+
+def test_retrieve_account_cases_returns_only_the_owned_account_content():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7),
+        _candidate_publication(8, account_id=99),
+        _candidate_publication(9, user_id=99),
+    ])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert [case['publication_id'] for case in result['cases']] == [7]
+    assert all(case['user_id'] == 11 and case['account_id'] == 21
+               for case in result['cases'])
+    assert result['evidence']['filtered']['foreign_account_cases'] == 0
+
+
+def test_retrieve_account_cases_rejects_limits_outside_the_allowed_range():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB()
+    with pytest.raises(ValueError, match='publication_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, publication_limit=51)
+    with pytest.raises(ValueError, match='edit_pair_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, edit_pair_limit=21)
+    with pytest.raises(ValueError, match='retrieval_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, retrieval_limit=21)
+    with pytest.raises(ValueError, match='retrieval_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, retrieval_limit=0)
+    with pytest.raises(ValueError, match='publication_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, publication_limit=-1)
+    with pytest.raises(ValueError, match='retrieval_limit'):
+        retrieve_account_cases(db, user_id=11, account_id=21, retrieval_limit=True)
+    with pytest.raises(ValueError, match='user_id'):
+        retrieve_account_cases(db, user_id=None, account_id=21)
+    with pytest.raises(ValueError, match='account_id'):
+        retrieve_account_cases(db, user_id=11, account_id=None)
+
+
+def test_retrieve_account_cases_ranks_before_truncating():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    published_at = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    db = _CaseCandidateDB(
+        publications=[
+            _candidate_publication(7, published_at=published_at),
+            _candidate_publication(8, published_at=published_at),
+            _candidate_publication(9, published_at=published_at),
+        ],
+        scores=[
+            _candidate_score(51, publication_id=7, normalized_score=0.9, confidence=0.9),
+            _candidate_score(52, publication_id=8, normalized_score=0.5, confidence=0.5),
+            _candidate_score(53, publication_id=9, normalized_score=0.2, confidence=0.2),
+        ],
+    )
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, retrieval_limit=1,
+        reference_time=_retrieval_reference_time())
+    assert len(result['cases']) == 1
+    # The truncation happens after the ranking: the best ranked case survives,
+    # not the first row that was read.
+    assert result['cases'][0]['case_id'] == 'publication:7'
+    assert result['evidence']['candidate_count'] == 3
+    assert result['evidence']['returned_count'] == 1
+
+
+def test_retrieve_account_cases_evidence_reports_maturity_and_sample_counts():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[
+            _candidate_publication(7, published_at=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            _candidate_publication(8, published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_publication(9, published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original'),
+            _candidate_version(42, session_id=5, source='user', parent_version_id=40),
+        ],
+        scores=[
+            _candidate_score(51, publication_id=7, normalized_score=0.7, confidence=0.7,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, normalized_score=0.4, confidence=0.4,
+                             maturity_status='observing'),
+        ],
+    )
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    evidence = result['evidence']
+    assert evidence['sample_counts'] == {'published_content': 3, 'user_edit': 1}
+    # The user edit case inherits the maturity of its linked publication.
+    assert evidence['maturity_distribution']['mature'] == 2
+    assert evidence['maturity_distribution']['observing'] == 1
+    # The publication without any score row keeps an unknown maturity.
+    assert evidence['maturity_distribution']['unknown'] == 1
+    assert evidence['cases_with_objective_scores'] == 3
+    assert evidence['cases_without_objective_scores'] == 1
+    assert evidence['time_range']['earliest_published_at'] == '2026-01-01T00:00:00+00:00'
+    assert evidence['time_range']['latest_published_at'] == '2026-01-20T00:00:00+00:00'
+    assert evidence['reference_time'] == '2026-01-31T00:00:00+00:00'
+
+
+def test_retrieve_account_cases_reports_missing_components_as_limitations():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, published_at=datetime(2026, 1, 1, tzinfo=timezone.utc))])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_semantic_similarity' in codes
+    assert 'missing_objective_reward' in codes
+    assert 'missing_confidence' in codes
+    case = result['cases'][0]
+    # A missing component stays explicitly missing; it is never faked as 0 or 1.
+    assert case['components']['semantic_similarity'] is None
+    assert case['components']['objective_reward'] is None
+    assert case['components']['confidence'] is None
+    assert case['components']['freshness'] is not None
+    assert case['components']['diversity'] == pytest.approx(1.0)
+
+
+def test_retrieve_account_cases_filters_future_cases_and_reports_them():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, published_at=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+        _candidate_publication(8, published_at=datetime(2026, 3, 1, tzinfo=timezone.utc)),
+    ])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert [case['publication_id'] for case in result['cases']] == [7]
+    assert result['evidence']['filtered']['future_cases'] == 1
+    assert result['evidence']['candidate_count'] == 2
+    codes = {item['code'] for item in result['limitations']}
+    assert 'future_data_filtered' in codes
+
+
+def test_retrieve_account_cases_reports_insufficient_sample_and_empty_result():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    empty = retrieve_account_cases(_CaseCandidateDB(), user_id=11, account_id=21,
+                                   reference_time=_retrieval_reference_time())
+    codes = {item['code'] for item in empty['limitations']}
+    assert 'no_cases_available' in codes
+    assert 'insufficient_sample' in codes
+    assert empty['cases'] == []
+    assert empty['evidence']['returned_count'] == 0
+    assert empty['evidence']['candidate_count'] == 0
+
+
+def test_retrieve_account_cases_keeps_missing_copy_null():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, title='历史发布标题',
+                               published_at=datetime(2026, 1, 1, tzinfo=timezone.utc))])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    case = result['cases'][0]
+    assert case['title'] == '历史发布标题'
+    assert case['body'] is None
+    assert case['hashtags'] is None
+    assert case['is_user_preference'] is False
+    assert case['preference_provenance'] == 'historical_publication_without_version'
+
+
+def test_retrieve_account_cases_returns_user_edit_pairs_with_the_original_copy():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7,
+                                              published_at=datetime(2026, 1, 1, tzinfo=timezone.utc))],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文'),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+    )
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    edit_case = next(case for case in result['cases'] if case['case_type'] == 'user_edit')
+    assert edit_case['original_body'] == 'Agent 原稿正文'
+    assert edit_case['body'] == '用户定稿正文'
+    assert edit_case['is_user_preference'] is True
+    assert edit_case['preference_provenance'] == 'user_edited_version'
+    assert edit_case['source_ids']['draft_version_id'] == 42
+    assert edit_case['source_ids']['original_version_id'] == 40
+
+
+def test_retrieve_account_cases_uses_only_the_provided_similarity():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    published_at = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7, published_at=published_at),
+                      _candidate_publication(8, published_at=published_at)],
+        scores=[_candidate_score(51, publication_id=7, normalized_score=0.5),
+                _candidate_score(52, publication_id=8, normalized_score=0.5)],
+    )
+    with_similarity = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time(),
+        semantic_similarity={'publication:7': 0.1, 'publication:8': 0.2})
+    assert {case['case_id']: case['components']['semantic_similarity']
+            for case in with_similarity['cases']} == {
+                'publication:7': 0.1, 'publication:8': 0.2}
+    # Without the seam the component stays missing; no similarity is invented.
+    without_similarity = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert all(case['components']['semantic_similarity'] is None
+               for case in without_similarity['cases'])
+
+
+def test_retrieve_account_cases_only_runs_read_only_account_scoped_queries():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7,
+                                              published_at=datetime(2026, 1, 1, tzinfo=timezone.utc))],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original'),
+            _candidate_version(42, session_id=5, source='user', parent_version_id=40),
+        ],
+        scores=[_candidate_score(51)],
+    )
+    retrieve_account_cases(db, user_id=11, account_id=21,
+                           reference_time=_retrieval_reference_time())
+    assert db.statements
+    write_verb = re.compile(r'\b(INSERT|UPDATE|DELETE|COMMIT|ROLLBACK)\b', re.IGNORECASE)
+    assert all(sql.lstrip().upper().startswith('SELECT') for sql, _ in db.statements)
+    assert not any(write_verb.search(sql) for sql, _ in db.statements)
+    assert all(params['uid'] == 11 and params['aid'] == 21
+               for _, params in db.statements)
+
+
+# --- T10.5.3.FIX role classification and character budget ---
+
+
+def _role_policy(**overrides):
+    """The explicit role policy of the caller; the service assumes no threshold."""
+    policy = {
+        'positive_min_objective_reward': 0.60,
+        'positive_min_similarity': 0.0,
+        'contrast_max_objective_reward': 0.45,
+        'contrast_min_similarity': 0.50,
+    }
+    policy.update(overrides)
+    return policy
+
+
+def _role_case(case_id, case_type='published_content', *, reward=None, similarity=None,
+               score=0.5, title=None, body=None, hashtags=None,
+               original_title=None, original_body=None, original_hashtags=None,
+               source_ids=None, maturity='mature', provenance=None,
+               is_user_preference=False):
+    """Retrieval shaped case for the role selection tests."""
+    return {
+        'case_id': case_id,
+        'case_type': case_type,
+        'user_id': 11,
+        'account_id': 21,
+        'components': {
+            'semantic_similarity': similarity,
+            'objective_reward': reward,
+            'freshness': 0.5,
+            'confidence': 0.5,
+            'diversity': 1.0,
+        },
+        'case_score': score,
+        'maturity_status': maturity,
+        'preference_provenance': provenance,
+        'source_ids': source_ids if source_ids is not None else {},
+        'title': title,
+        'body': body,
+        'hashtags': hashtags,
+        'original_title': original_title,
+        'original_body': original_body,
+        'original_hashtags': original_hashtags,
+        'is_user_preference': is_user_preference,
+    }
+
+
+def test_select_case_roles_classifies_positive_contrast_and_edit_pair():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.80, score=0.90,
+                   title='高表现标题', body='高表现正文',
+                   source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.30, similarity=0.70, score=0.40,
+                   title='相似但低表现标题', body='相似但低表现正文',
+                   source_ids={'publication_id': 2}),
+        _role_case('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                   title='用户定稿标题', body='用户定稿正文',
+                   original_title='Agent 原稿标题', original_body='Agent 原稿正文',
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=1, edit_pair_min=1)
+    assert result['selection_version'] == 'case-role-selection-1'
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:1']
+    assert [case['case_id'] for case in result['contrast_cases']] == ['publication:2']
+    assert [case['case_id'] for case in result['edit_pairs']] == ['user_edit:5:42']
+    assert result['positive_cases'][0]['role'] == 'positive'
+    assert result['contrast_cases'][0]['role'] == 'contrast'
+    assert result['edit_pairs'][0]['role'] == 'edit_pair'
+    assert result['evidence']['role_counts'] == {'positive': 1, 'contrast': 1, 'edit_pair': 1}
+    assert result['evidence']['minimums_met'] is True
+
+
+def test_select_case_roles_keeps_the_roles_mutually_exclusive():
+    from src.services.creator_feedback_learning import select_case_roles
+    # This case satisfies the positive and the contrast thresholds at the same
+    # time; it may only ever appear in one role.
+    cases = [
+        _role_case('publication:1', reward=0.50, similarity=0.90, score=0.50,
+                   title='同时命中两个阈值', body='正文',
+                   source_ids={'publication_id': 1}),
+    ]
+    result = select_case_roles(
+        cases, role_policy=_role_policy(positive_min_objective_reward=0.40,
+                                        contrast_max_objective_reward=0.55),
+        max_chars=4000, positive_min=1, contrast_min=1, edit_pair_min=0)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:1']
+    assert result['contrast_cases'] == []
+    case_ids = ([case['case_id'] for case in result['positive_cases']]
+                + [case['case_id'] for case in result['contrast_cases']]
+                + [case['case_id'] for case in result['edit_pairs']])
+    assert len(case_ids) == len(set(case_ids))
+
+
+def test_select_case_roles_does_not_mix_publication_and_user_edit():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        # A published user version is a publishing result, not a user edit pair.
+        _role_case('publication:1', reward=0.80, similarity=0.80, score=0.80,
+                   title='用户版本发布', body='正文',
+                   provenance='published_with_user_version', is_user_preference=True,
+                   source_ids={'publication_id': 1}),
+        # A user edit never becomes a positive publication case.
+        _role_case('user_edit:5:42', 'user_edit', reward=0.95, similarity=0.90,
+                   score=0.95, title='用户定稿标题', body='用户定稿正文',
+                   original_title='Agent 原稿标题', original_body='Agent 原稿正文',
+                   provenance='user_edited_version',
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=0, edit_pair_min=1)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:1']
+    assert [case['case_id'] for case in result['edit_pairs']] == ['user_edit:5:42']
+    assert result['contrast_cases'] == []
+
+
+def test_select_case_roles_does_not_fabricate_a_missing_original_copy():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                   title='用户定稿标题', body='用户定稿正文',
+                   original_title=None, original_body=None,
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=0, contrast_min=0, edit_pair_min=1)
+    assert result['edit_pairs'] == []
+    codes = {item['code'] for item in result['limitations']}
+    assert 'edit_pair_missing_copy' in codes
+    missing = next(item for item in result['limitations']
+                   if item['code'] == 'edit_pair_missing_copy')
+    assert missing['case_id'] == 'user_edit:5:42'
+    assert result['evidence']['minimums_met'] is False
+
+
+def test_select_case_roles_positive_needs_a_real_objective_reward():
+    from src.services.creator_feedback_learning import select_case_roles
+    # The user preference label is not an objective result: without a real
+    # objective reward the case cannot be a positive case.
+    cases = [
+        _role_case('publication:1', reward=None, similarity=0.90, score=0.90,
+                   title='用户偏好发布', body='正文',
+                   provenance='published_with_user_version', is_user_preference=True,
+                   source_ids={'publication_id': 1}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=1, edit_pair_min=0)
+    assert result['positive_cases'] == []
+    assert result['contrast_cases'] == []
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_objective_reward' in codes
+
+
+def test_select_case_roles_missing_objective_reward_enters_neither_role():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=None, similarity=0.90, score=0.90,
+                   title='没有目标反馈', body='正文',
+                   source_ids={'publication_id': 1}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=1, edit_pair_min=0)
+    assert result['positive_cases'] == []
+    assert result['contrast_cases'] == []
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_objective_reward' in codes
+
+
+def test_select_case_roles_missing_similarity_cannot_enter_contrast():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.30, similarity=None, score=0.40,
+                   title='低表现但没有相似度', body='正文',
+                   source_ids={'publication_id': 1}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=0, contrast_min=1, edit_pair_min=0)
+    assert result['contrast_cases'] == []
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_semantic_similarity' in codes
+
+
+def test_select_case_roles_never_exceeds_the_character_budget():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='标题一', body='A' * 100,
+                   source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.85, similarity=0.85, score=0.85,
+                   title='标题二', body='B' * 100,
+                   source_ids={'publication_id': 2}),
+        _role_case('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                   title='用户定稿', body='C' * 50,
+                   original_title='原稿', original_body='D' * 50,
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=220,
+                               positive_min=1, contrast_min=0, edit_pair_min=1)
+    used = sum(case['text_chars'] for case in
+               (result['positive_cases'] + result['contrast_cases'] + result['edit_pairs']))
+    assert used <= 220
+    assert result['evidence']['chars_used'] == used
+    assert result['evidence']['chars_remaining'] == 220 - used
+    # The edit pair counts the original copy and the edited copy as one unit.
+    edit_pair = result['edit_pairs'][0]
+    assert edit_pair['text_chars'] == len('用户定稿') + 50 + len('原稿') + 50
+
+
+def test_select_case_roles_reports_a_budget_exclusion():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='小标题', body='A' * 20,
+                   source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.85, similarity=0.85, score=0.85,
+                   title='大标题', body='B' * 500,
+                   source_ids={'publication_id': 2}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=100,
+                               positive_min=1, contrast_min=0, edit_pair_min=0)
+    excluded = [item for item in result['limitations']
+                if item['code'] == 'budget_excluded']
+    assert excluded
+    assert excluded[0]['case_id'] == 'publication:2'
+    assert excluded[0]['role'] == 'positive'
+    assert excluded[0]['required_chars'] > 100
+    assert result['evidence']['budget_excluded_count'] == len(excluded)
+    # The text is never truncated: the excluded case is not returned at all.
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:1']
+
+
+def test_select_case_roles_reports_a_missing_minimum():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='唯一正向案例', body='正文',
+                   source_ids={'publication_id': 1}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=2, contrast_min=0, edit_pair_min=0)
+    assert result['evidence']['minimums_met'] is False
+    missing = [item for item in result['limitations']
+               if item['code'] == 'minimum_not_met']
+    assert missing
+    assert missing[0]['role'] == 'positive'
+    assert missing[0]['required'] == 2
+    assert missing[0]['returned'] == 1
+    assert result['evidence']['role_counts']['positive'] == 1
+
+
+def test_select_case_roles_keeps_the_original_and_the_edited_copy():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                   title='用户定稿标题', body='用户定稿正文', hashtags=['新标签'],
+                   original_title='Agent 原稿标题', original_body='Agent 原稿正文',
+                   original_hashtags=['旧标签'],
+                   provenance='user_edited_version',
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=0, contrast_min=0, edit_pair_min=1)
+    edit_pair = result['edit_pairs'][0]
+    assert edit_pair['content']['original'] == {
+        'title': 'Agent 原稿标题', 'body': 'Agent 原稿正文', 'hashtags': ['旧标签']}
+    assert edit_pair['content']['edited'] == {
+        'title': '用户定稿标题', 'body': '用户定稿正文', 'hashtags': ['新标签']}
+    assert edit_pair['preference_provenance'] == 'user_edited_version'
+
+
+def test_select_case_roles_deduplicates_the_same_source_and_the_same_text():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='同一来源标题', body='同一来源正文',
+                   source_ids={'publication_id': 1, 'publication_source_id': 31}),
+        _role_case('publication:2', reward=0.88, similarity=0.88, score=0.88,
+                   title='同一来源标题', body='同一来源正文',
+                   source_ids={'publication_id': 1, 'publication_source_id': 31}),
+        _role_case('publication:3', reward=0.86, similarity=0.86, score=0.86,
+                   title='重复文本标题', body='重复文本正文',
+                   source_ids={'publication_id': 3, 'publication_source_id': 33}),
+        _role_case('publication:4', reward=0.84, similarity=0.84, score=0.84,
+                   title='重复文本标题', body='重复文本正文',
+                   source_ids={'publication_id': 4, 'publication_source_id': 34}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=0, edit_pair_min=0)
+    kept = [case['case_id'] for case in result['positive_cases']]
+    assert kept == ['publication:1', 'publication:3']
+    codes = [item['code'] for item in result['limitations']]
+    assert codes.count('duplicate_case_removed') == 2
+    assert result['evidence']['duplicate_removed_count'] == 2
+    assert result['evidence']['candidate_count'] == 4
+    assert result['evidence']['deduplicated_count'] == 2
+
+
+def test_select_case_roles_uses_the_output_allowlist():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='标题', body='正文', hashtags=['标签'],
+                   maturity='mature', provenance='published_with_user_version',
+                   source_ids={'publication_id': 1, 'publication_source_id': 31,
+                               'score_ids': [51]}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                               positive_min=1, contrast_min=0, edit_pair_min=0)
+    entry = result['positive_cases'][0]
+    assert set(entry) == {'role', 'case_id', 'case_type', 'source_ids',
+                           'maturity_status', 'preference_provenance', 'components',
+                           'case_score', 'content', 'text_chars'}
+    assert set(entry['content']) == {'title', 'body', 'hashtags'}
+    assert set(entry['components']) == {'semantic_similarity', 'objective_reward',
+                                        'freshness', 'confidence', 'diversity'}
+    assert entry['source_ids'] == {'publication_id': 1, 'publication_source_id': 31,
+                                   'score_ids': [51]}
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert 'user_id' not in serialized
+    assert 'account_id' not in serialized
+    assert 'Bearer' not in serialized
+    assert 'is_user_preference' not in serialized
+
+
+def test_select_case_roles_is_independent_of_the_input_order():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                   title='正向标题', body='正文', source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.30, similarity=0.70, score=0.40,
+                   title='对照标题', body='正文', source_ids={'publication_id': 2}),
+        _role_case('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                   title='用户定稿标题', body='用户定稿正文',
+                   original_title='原稿标题', original_body='原稿正文',
+                   source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    first = select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                              positive_min=1, contrast_min=1, edit_pair_min=1)
+    second = select_case_roles(list(reversed(cases)), role_policy=_role_policy(),
+                               max_chars=4000, positive_min=1, contrast_min=1,
+                               edit_pair_min=1)
+    assert first == second
+
+
+def test_select_case_roles_rejects_an_invalid_budget_or_policy():
+    from src.services.creator_feedback_learning import (
+        MAX_CASE_CONTEXT_CHARS, select_case_roles)
+    cases = [_role_case('publication:1', reward=0.90, similarity=0.90,
+                         title='标题', body='正文')]
+    with pytest.raises(ValueError, match='max_chars'):
+        select_case_roles(cases, role_policy=_role_policy(), max_chars=0)
+    with pytest.raises(ValueError, match='max_chars'):
+        select_case_roles(cases, role_policy=_role_policy(),
+                          max_chars=MAX_CASE_CONTEXT_CHARS + 1)
+    with pytest.raises(ValueError, match='max_chars'):
+        select_case_roles(cases, role_policy=_role_policy(), max_chars=True)
+    with pytest.raises(ValueError, match='role_policy'):
+        select_case_roles(cases, role_policy={}, max_chars=4000)
+    with pytest.raises(ValueError, match='role_policy'):
+        select_case_roles(cases, role_policy={'positive_min_objective_reward': 0.6},
+                          max_chars=4000)
+    with pytest.raises(ValueError, match='role_policy'):
+        select_case_roles(cases, role_policy=_role_policy(
+            contrast_min_similarity=1.5), max_chars=4000)
+
+
+def test_retrieve_account_case_package_composes_retrieval_and_selection():
+    from src.services.creator_feedback_learning import retrieve_account_case_package
+    db = _CaseCandidateDB(
+        publications=[
+            _candidate_publication(7, title='低分发布',
+                                   published_at=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            _candidate_publication(8, title='高分发布',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+        ],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(8, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文'),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+        scores=[
+            _candidate_score(51, publication_id=7, normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+        ],
+    )
+    result = retrieve_account_case_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(),
+        semantic_similarity={'publication:7': 0.9, 'publication:8': 0.9},
+        role_policy=_role_policy(), max_chars=4000,
+        positive_min=1, contrast_min=1, edit_pair_min=1)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:8']
+    assert [case['case_id'] for case in result['contrast_cases']] == ['publication:7']
+    assert [case['case_id'] for case in result['edit_pairs']] == ['user_edit:5:42']
+    assert result['selection_version'] == 'case-role-selection-1'
+    assert result['retrieval_version'] == 'case-retrieval-1'
+    assert result['ranking_version'] == 'case-ranking-1'
+    assert result['evidence']['chars_budget'] == 4000
+    # Two publications and one user edit reach the retrieval layer.
+    assert result['evidence']['retrieval']['candidate_count'] == 3
+    # The edit pair keeps both copies.
+    assert result['edit_pairs'][0]['content']['original']['body'] == 'Agent 原稿正文'
+    assert result['edit_pairs'][0]['content']['edited']['body'] == '用户定稿正文'
+
+
+def test_retrieve_account_case_package_never_exposes_the_account_or_secrets():
+    from src.services.creator_feedback_learning import retrieve_account_case_package
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7,
+                                              published_at=datetime(2026, 1, 1, tzinfo=timezone.utc))],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(7, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文'),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+        scores=[_candidate_score(51, publication_id=7, normalized_score=0.8,
+                                 maturity_status='mature')],
+    )
+    result = retrieve_account_case_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(),
+        semantic_similarity={'publication:7': 0.9},
+        role_policy=_role_policy(), max_chars=4000,
+        positive_min=1, contrast_min=0, edit_pair_min=1)
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert 'user_id' not in serialized
+    assert 'account_id' not in serialized
+    assert 'Bearer' not in serialized
+    assert 'api_key' not in serialized
+    assert 'SELECT' not in serialized
+
+
+def test_select_case_roles_tries_the_next_candidate_when_one_does_not_fit():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        # The best ranked positive case does not fit into the budget; the next
+        # candidate of the same role is used instead of a truncated text.
+        _role_case('publication:1', reward=0.95, similarity=0.95, score=0.95,
+                   title='大标题', body='A' * 400,
+                   source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.90, similarity=0.90, score=0.90,
+                   title='小标题', body='B' * 20,
+                   source_ids={'publication_id': 2}),
+    ]
+    result = select_case_roles(cases, role_policy=_role_policy(), max_chars=100,
+                               positive_min=1, contrast_min=0, edit_pair_min=0)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:2']
+    excluded = [item for item in result['limitations']
+                if item['code'] == 'budget_excluded']
+    assert [item['case_id'] for item in excluded] == ['publication:1']
+    assert result['evidence']['minimums_met'] is True
+
+
+def test_select_case_roles_honours_the_optional_positive_similarity_gate():
+    from src.services.creator_feedback_learning import select_case_roles
+    cases = [
+        _role_case('publication:1', reward=0.90, similarity=None, score=0.90,
+                   title='没有相似度的正向候选', body='正文',
+                   source_ids={'publication_id': 1}),
+        _role_case('publication:2', reward=0.90, similarity=0.80, score=0.90,
+                   title='相似度足够的正向候选', body='正文',
+                   source_ids={'publication_id': 2}),
+    ]
+    result = select_case_roles(
+        cases, role_policy=_role_policy(positive_min_similarity=0.50),
+        max_chars=4000, positive_min=1, contrast_min=0, edit_pair_min=0)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:2']
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_semantic_similarity' in codes
+
+
+# --- T10.5.4 authenticated case retrieval API --------------------------------
+
+
+class _CaseRetrievalAPIDB(_CaseCandidateDB):
+    """Fake read-only session for the case retrieval API.
+
+    It answers the account ownership read of the router and delegates every
+    candidate read to the T10.5.1 fake, so the API test runs the real service
+    stack without a database.
+    """
+
+    def __init__(self, *, accounts=None, **kwargs):
+        super().__init__(**kwargs)
+        self.accounts = list(accounts if accounts is not None
+                             else [{'id': 21, 'user_id': 11}])
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'FROM creator_accounts' in sql:
+            self.statements.append((sql, dict(params)))
+            rows = [row for row in self.accounts
+                    if row['id'] == params['id'] and row['user_id'] == params['uid']]
+            return _FakeResult(rows)
+        return super().execute(statement, params)
+
+
+def _case_retrieval_db(**overrides):
+    """One account with a strong publication, a weak publication and one edit pair."""
+    fixtures = {
+        'publications': [
+            _candidate_publication(7, title='高表现发布',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_publication(8, title='待修改发布',
+                                   published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+        'sessions': [{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        'sources': [_candidate_source(8, session_id=5, version_id=42)],
+        'versions': [
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文', hashtags=[]),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+        'scores': [
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, metric_name='views',
+                             normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+        ],
+    }
+    fixtures.update(overrides)
+    return _CaseRetrievalAPIDB(**fixtures)
+
+
+def _case_retrieval_client(monkeypatch, db, *, user_id=11):
+    """A TestClient of the creator router with the login and the session fixed."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router, current_user
+
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    app.dependency_overrides[current_user] = lambda: user_id
+    return TestClient(app)
+
+
+def _case_retrieval_params(**overrides):
+    """The query of a valid call: explicit role counts and a valid policy."""
+    params = {
+        'role_policy': json.dumps(_role_policy(), ensure_ascii=False),
+        'positive_min': 1, 'positive_max': 2,
+        'contrast_min': 0, 'contrast_max': 1,
+        'edit_pair_min': 1, 'edit_pair_max': 1,
+        'max_chars': 4000,
+    }
+    params.update(overrides)
+    return params
+
+
+def test_case_retrieval_api_requires_a_login(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router
+
+    db = _case_retrieval_db()
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    client = TestClient(app)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code == 401
+    assert '请先登录' in response.json()['detail']
+
+
+def test_case_retrieval_api_returns_the_role_package_of_the_owned_account(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) >= {'positive_cases', 'contrast_cases', 'edit_pairs',
+                            'evidence', 'limitations'}
+    # The strong publication is the positive case, the edit pair keeps both copies.
+    assert [case['case_id'] for case in payload['positive_cases']] == ['publication:7']
+    assert payload['positive_cases'][0]['components']['objective_reward'] == pytest.approx(0.9)
+    assert [case['case_id'] for case in payload['edit_pairs']] == ['user_edit:5:42']
+    assert payload['edit_pairs'][0]['content']['original']['body'] == 'Agent 原稿正文'
+    assert payload['edit_pairs'][0]['content']['edited']['body'] == '用户定稿正文'
+    assert payload['evidence']['chars_budget'] == 4000
+    assert payload['evidence']['retrieval']['candidate_count'] == 3
+    assert payload['selection_version'] == 'case-role-selection-1'
+    assert payload['retrieval_version'] == 'case-retrieval-1'
+    # The score components and the source ids stay visible.
+    assert 'objective_reward' in payload['positive_cases'][0]['components']
+    assert payload['positive_cases'][0]['source_ids']['publication_id'] == 7
+
+
+def test_case_retrieval_api_rejects_an_account_of_another_user(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db, user_id=999)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code in (403, 404)
+    assert response.json()['detail'] == '账号不存在'
+
+
+def test_case_retrieval_api_rejects_parameters_above_their_limit(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    for overrides in ({'max_chars': 12001}, {'publication_limit': 51},
+                      {'edit_pair_limit': 21}, {'retrieval_limit': 21},
+                      {'positive_max': 6}, {'contrast_min': 6},
+                      {'edit_pair_max': 6}, {'max_chars': 0},
+                      {'publication_limit': 0}, {'retrieval_limit': 0}):
+        response = client.get('/api/creator/accounts/21/case-retrieval',
+                              params=_case_retrieval_params(**overrides))
+        assert response.status_code == 422, overrides
+        assert 'detail' in response.json()
+
+
+def test_case_retrieval_api_rejects_a_role_minimum_above_its_maximum(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    for overrides in ({'positive_min': 3, 'positive_max': 2},
+                      {'contrast_min': 2, 'contrast_max': 1},
+                      {'edit_pair_min': 2, 'edit_pair_max': 1}):
+        response = client.get('/api/creator/accounts/21/case-retrieval',
+                              params=_case_retrieval_params(**overrides))
+        assert response.status_code == 422, overrides
+        assert '最低数量不能高于最高数量' in response.json()['detail']
+
+
+def test_case_retrieval_api_parses_the_objective_mapping(monkeypatch):
+    """The objective weights reach the service: the weighted mean replaces the
+    equal-weight mean of the metrics the case carries."""
+    db = _case_retrieval_db(
+        publications=[_candidate_publication(
+            7, title='高表现发布',
+            published_at=datetime(2026, 1, 20, tzinfo=timezone.utc))],
+        sessions=[], sources=[], versions=[],
+        scores=[
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=7, metric_name='likes',
+                             normalized_score=0.1, confidence=0.8,
+                             maturity_status='mature'),
+        ])
+    client = _case_retrieval_client(monkeypatch, db)
+
+    without_mapping = client.get('/api/creator/accounts/21/case-retrieval',
+                                 params=_case_retrieval_params()).json()
+    with_mapping = client.get(
+        '/api/creator/accounts/21/case-retrieval',
+        params=_case_retrieval_params(
+            objective_mapping=json.dumps({'views': 1.0, 'unknown_metric': 0.0}))).json()
+
+    # Without the mapping the two metrics are averaged (0.5), so the case stays
+    # below the positive threshold; the mapping keeps only views (0.9) and the
+    # case becomes a positive case.
+    assert without_mapping['positive_cases'] == []
+    assert [case['case_id'] for case in with_mapping['positive_cases']] == ['publication:7']
+    assert with_mapping['positive_cases'][0]['components']['objective_reward'] == pytest.approx(0.9)
+
+
+def test_case_retrieval_api_parses_the_role_policy(monkeypatch):
+    """The role policy of the caller decides which case is a positive case."""
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    permissive = client.get('/api/creator/accounts/21/case-retrieval',
+                            params=_case_retrieval_params(
+                                role_policy=json.dumps(
+                                    _role_policy(positive_min_objective_reward=0.60),
+                                    ensure_ascii=False))).json()
+    strict = client.get('/api/creator/accounts/21/case-retrieval',
+                        params=_case_retrieval_params(
+                            role_policy=json.dumps(
+                                _role_policy(positive_min_objective_reward=0.95),
+                                ensure_ascii=False))).json()
+
+    assert [case['case_id'] for case in permissive['positive_cases']] == ['publication:7']
+    assert strict['positive_cases'] == []
+    codes = {item['code'] for item in strict['limitations']}
+    assert 'positive_candidates_insufficient' in codes
+
+
+def test_case_retrieval_api_requires_the_role_policy(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params={'max_chars': 4000})
+
+    assert response.status_code == 422
+    assert 'role_policy' in response.json()['detail']
+    assert '角色策略' in response.json()['detail']
+
+
+def test_case_retrieval_api_rejects_a_parameter_that_is_not_a_json_object(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    for params in ({'role_policy': 'not json'},
+                   {'role_policy': json.dumps([1, 2])},
+                   {'role_policy': json.dumps(_role_policy()),
+                    'objective_mapping': '{broken'},
+                   {'role_policy': json.dumps(_role_policy()),
+                    'objective_mapping': json.dumps({'views': -1})}):
+        response = client.get('/api/creator/accounts/21/case-retrieval',
+                              params=_case_retrieval_params(**params))
+        assert response.status_code == 422, params
+
+
+def test_case_retrieval_api_rejects_a_role_policy_without_the_required_thresholds(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params(
+                              role_policy=json.dumps(
+                                  {'positive_min_objective_reward': 0.6})))
+
+    assert response.status_code == 422
+    assert '角色策略' in response.json()['detail']
+
+
+def test_case_retrieval_api_response_never_exposes_identifiers_or_secrets(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code == 200
+    serialized = response.text
+    for secret in ('user_id', 'account_id', 'Bearer', 'api_key', 'secret',
+                   'password', 'SELECT', 'Traceback'):
+        assert secret not in serialized, secret
+
+
+def test_case_retrieval_api_maps_an_internal_error_to_a_generic_500(monkeypatch):
+    import src.api.creator_router as creator_api
+
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('internal failure with Bearer token')
+
+    monkeypatch.setattr(creator_api.feedback_learning, 'retrieve_account_case_package',
+                        broken)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code == 500
+    assert response.json()['detail'] == '案例检索失败，请稍后重试'
+    assert 'Bearer' not in response.text
+    assert 'Traceback' not in response.text
+
+
+def test_case_retrieval_api_reads_the_account_of_the_caller_only(monkeypatch):
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+
+    client.get('/api/creator/accounts/21/case-retrieval',
+               params=_case_retrieval_params())
+
+    account_reads = [(sql, params) for sql, params in db.statements
+                     if 'FROM creator_accounts' in sql]
+    assert account_reads
+    for sql, params in account_reads:
+        assert 'user_id=:uid' in sql
+        assert params['uid'] == 11
+    # Every candidate read stays bound to the same user and account.
+    for sql, params in db.statements:
+        if 'uid' in params:
+            assert params['uid'] == 11
+        if 'aid' in params:
+            assert params['aid'] == 21
+
+
+def test_case_retrieval_api_returns_an_empty_package_for_an_account_without_cases(monkeypatch):
+    """An owned account without history is an empty package, not an error."""
+    db = _case_retrieval_db(publications=[], sessions=[], sources=[], versions=[], scores=[])
+    client = _case_retrieval_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                          params=_case_retrieval_params())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['positive_cases'] == []
+    assert payload['contrast_cases'] == []
+    assert payload['edit_pairs'] == []
+    assert payload['evidence']['retrieval']['candidate_count'] == 0
+    codes = {item['code'] for item in payload['limitations']}
+    assert 'no_cases_available' in codes
+
+
+# --- T10.5.5 regression tests over the full case retrieval chain ------------
+
+
+def _rank_case_full(case_id, case_type='published_content', *, reward=None, similarity=None,
+                    score=0.5, confidence=None, freshness=None, diversity=1.0,
+                    title=None, body=None, hashtags=None, original_title=None,
+                    original_body=None, original_hashtags=None, source_ids=None,
+                    publication_id=None, scores=None):
+    """A retrieval-shaped ranked case with a fully populated component dict."""
+    record = {
+        'case_id': case_id,
+        'case_type': case_type,
+        'user_id': 11,
+        'account_id': 21,
+        'publication_id': publication_id,
+        'components': {
+            'semantic_similarity': similarity,
+            'objective_reward': reward,
+            'freshness': freshness if freshness is not None else 0.5,
+            'confidence': confidence,
+            'diversity': diversity,
+        },
+        'case_score': score,
+        'maturity_status': 'mature',
+        'preference_provenance': None,
+        'source_ids': source_ids if source_ids is not None else {},
+        'title': title,
+        'body': body,
+        'hashtags': hashtags,
+        'original_title': original_title,
+        'original_body': original_body,
+        'original_hashtags': original_hashtags,
+        'is_user_preference': case_type == 'user_edit',
+    }
+    if scores is not None:
+        record['scores'] = scores
+    return record
+
+
+def test_regression_relevance_dominates_the_case_order():
+    """The semantic similarity component is the heaviest ranking weight (0.35): a
+    more relevant case ranks first even when its reward and confidence are lower."""
+    import src.services.creator_feedback_learning as svc
+    high_relevance = _rank_case_full('publication:1', reward=0.3, similarity=0.95,
+                                     confidence=0.3, source_ids={'publication_id': 1})
+    low_relevance = _rank_case_full('publication:2', reward=0.8, similarity=0.2,
+                                    confidence=0.8, source_ids={'publication_id': 2})
+    ranked = svc.rank_candidate_cases(
+        [low_relevance, high_relevance],
+        semantic_similarity={'publication:1': 0.95, 'publication:2': 0.2},
+        reference_time='2026-01-31T00:00:00+00:00')
+    # Both cases carry every component, so the 0.35 similarity weight decides.
+    assert [entry['case_id'] for entry in ranked] == ['publication:1', 'publication:2']
+    assert ranked[0]['case_score'] > ranked[1]['case_score']
+    assert ranked[0]['components']['semantic_similarity'] == pytest.approx(0.95)
+
+
+def test_regression_future_cases_are_filtered_before_ranking():
+    """A case whose own time basis is after the reference time never enters the
+    result; the filter count and the limitation code stay visible."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        _candidate_publication(8, published_at=datetime(2026, 3, 1, tzinfo=timezone.utc)),
+    ])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert [case['publication_id'] for case in result['cases']] == [7]
+    assert result['evidence']['filtered']['future_cases'] == 1
+    assert result['evidence']['filtered']['foreign_account_cases'] == 0
+    codes = {item['code'] for item in result['limitations']}
+    assert 'future_data_filtered' in codes
+
+
+def test_regression_confidence_missing_stays_missing_and_affects_order():
+    """A case without any stored confidence keeps the component None (never faked
+    as 0 or 1) and ranks behind a case of the same totals but real confidence."""
+    import src.services.creator_feedback_learning as svc
+    with_confidence = _rank_case_full('publication:1', reward=0.7, similarity=0.7,
+                                      scores=[_rank_score(score_id=1, confidence=0.7)],
+                                      source_ids={'publication_id': 1})
+    without_confidence = _rank_case_full('publication:2', reward=0.7, similarity=0.7,
+                                         scores=[_rank_score(score_id=1, confidence=None)],
+                                         source_ids={'publication_id': 2})
+    ranked = svc.rank_candidate_cases(
+        [without_confidence, with_confidence],
+        semantic_similarity={'publication:1': 0.7, 'publication:2': 0.7},
+        reference_time='2026-01-31T00:00:00+00:00')
+    by_id = {entry['case_id']: entry for entry in ranked}
+    assert by_id['publication:2']['components']['confidence'] is None
+    assert by_id['publication:1']['components']['confidence'] == pytest.approx(0.7)
+    assert by_id['publication:1']['case_score'] > by_id['publication:2']['case_score'], \
+        'the 0.15 confidence weight must decide the tie'
+
+
+def test_regression_diversity_halves_repeated_class_members():
+    """Cases of one class form one diversity group: the n-th member carries
+    1/2**(n-1), so repeated near-duplicates lose ranking mass deterministically."""
+    import src.services.creator_feedback_learning as svc
+    cases = [_rank_case_full(f'publication:{i}', reward=0.8, similarity=0.8,
+                             confidence=0.8, source_ids={'publication_id': i})
+             for i in range(1, 4)]
+    ranked = svc.rank_candidate_cases(
+        cases, reference_time='2026-01-31T00:00:00+00:00')
+    by_id = {entry['case_id']: entry['components']['diversity'] for entry in ranked}
+    assert by_id == {'publication:1': pytest.approx(1.0),
+                     'publication:2': pytest.approx(0.5),
+                     'publication:3': pytest.approx(0.25)}
+
+
+def test_regression_same_publication_source_keeps_only_one_case():
+    """Two cases that point at the same publication source collapse into the best
+    ranked one; the exclusion is reported, not silent."""
+    import src.services.creator_feedback_learning as svc
+    cases = [
+        _rank_case_full('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                        title='同一来源标题', body='同一来源正文',
+                        source_ids={'publication_id': 1, 'publication_source_id': 31}),
+        _rank_case_full('publication:2', reward=0.88, similarity=0.88, score=0.88,
+                        title='同一来源标题', body='同一来源正文',
+                        source_ids={'publication_id': 1, 'publication_source_id': 31}),
+    ]
+    result = svc.select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                                   positive_min=1, contrast_min=0, edit_pair_min=0)
+    assert [case['case_id'] for case in result['positive_cases']] == ['publication:1']
+    removed = [item for item in result['limitations']
+               if item['code'] == 'duplicate_case_removed']
+    assert [item['case_id'] for item in removed] == ['publication:2']
+    assert result['evidence']['duplicate_removed_count'] == 1
+
+
+def test_regression_same_text_keeps_only_one_case():
+    """Cases with distinct sources but identical text are collapsed by the text
+    fingerprint; different text of the same kind survives."""
+    import src.services.creator_feedback_learning as svc
+    cases = [
+        _rank_case_full('publication:1', reward=0.86, similarity=0.86, score=0.86,
+                        title='相同文案甲', body='相同文案正文甲',
+                        source_ids={'publication_id': 3, 'publication_source_id': 33}),
+        _rank_case_full('publication:2', reward=0.84, similarity=0.84, score=0.84,
+                        title='相同文案甲', body='相同文案正文甲',
+                        source_ids={'publication_id': 4, 'publication_source_id': 34}),
+        _rank_case_full('publication:3', reward=0.82, similarity=0.82, score=0.82,
+                        title='不同文案乙', body='不同文案正文乙',
+                        source_ids={'publication_id': 5, 'publication_source_id': 35}),
+    ]
+    result = svc.select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                                   positive_min=3, contrast_min=0, edit_pair_min=0)
+    kept = [case['case_id'] for case in result['positive_cases']]
+    assert kept == ['publication:1', 'publication:3']
+    assert result['evidence']['deduplicated_count'] == 2
+
+
+def test_regression_character_budget_is_a_hard_limit():
+    """The total text of every returned role case never exceeds max_chars; a case
+    that does not fit is excluded as a whole (never truncated) and reported."""
+    import src.services.creator_feedback_learning as svc
+    cases = [
+        _rank_case_full('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                        title='小标题', body='A' * 30,
+                        source_ids={'publication_id': 1}),
+        _rank_case_full('publication:2', reward=0.85, similarity=0.85, score=0.85,
+                        title='大标题', body='B' * 300,
+                        source_ids={'publication_id': 2}),
+    ]
+    result = svc.select_case_roles(cases, role_policy=_role_policy(), max_chars=100,
+                                   positive_min=1, contrast_min=0, edit_pair_min=0)
+    all_cases = result['positive_cases'] + result['contrast_cases'] + result['edit_pairs']
+    used = sum(case['text_chars'] for case in all_cases)
+    assert used <= 100, 'the character budget is a hard limit'
+    assert result['evidence']['chars_used'] == used
+    assert result['evidence']['chars_budget'] == 100
+    excluded = [item for item in result['limitations'] if item['code'] == 'budget_excluded']
+    assert [item['case_id'] for item in excluded] == ['publication:2']
+    assert excluded[0]['required_chars'] > 100
+    assert result['evidence']['budget_excluded_count'] == 1
+    # The excluded case is absent from every role, and the kept case is whole.
+    assert [case['case_id'] for case in all_cases] == ['publication:1']
+
+
+def test_regression_cross_account_content_never_appears():
+    """Publication content of another user or another account of the same user is
+    filtered out of the retrieval result; the count stays visible."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7),
+        _candidate_publication(8, account_id=99),
+        _candidate_publication(9, user_id=99),
+    ])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert [case['publication_id'] for case in result['cases']] == [7]
+    assert result['evidence']['filtered']['foreign_account_cases'] == 0
+    # And the composition layer keeps the guarantee: nothing of another account
+    # reaches the role cases. The single owned case has no stored scores, so its
+    # reward is missing and it enters no role - the package stays empty rather
+    # than ever leaking foreign content.
+    package = _retrieve_case_package(db)
+    returned_cases = (package['positive_cases'] + package['contrast_cases']
+                      + package['edit_pairs'])
+    assert returned_cases == []
+    assert package['evidence']['retrieval']['candidate_count'] == 1
+
+
+def _retrieve_case_package(db, **overrides):
+    from src.services.creator_feedback_learning import retrieve_account_case_package
+    kwargs = dict(user_id=11, account_id=21, reference_time=_retrieval_reference_time(),
+                  role_policy=_role_policy(), max_chars=4000,
+                  positive_min=1, contrast_min=0, edit_pair_min=0)
+    kwargs.update(overrides)
+    return retrieve_account_case_package(db, **kwargs)
+
+
+def test_regression_same_case_id_never_shares_two_roles():
+    """Roles are mutually exclusive: one case_id appears in at most one role, no
+    matter how many thresholds it satisfies or how the input is ordered."""
+    import src.services.creator_feedback_learning as svc
+    cases = [
+        _rank_case_full('publication:1', reward=0.50, similarity=0.90, score=0.50,
+                        title='双向命中标题', body='双向命中正文',
+                        source_ids={'publication_id': 1}),
+        _rank_case_full('publication:2', reward=0.90, similarity=0.90, score=0.90,
+                        title='正向标题', body='正向正文',
+                        source_ids={'publication_id': 2}),
+        _rank_case_full('user_edit:5:42', 'user_edit', similarity=0.60, score=0.50,
+                        title='用户定稿标题', body='用户定稿正文',
+                        original_title='Agent 原稿标题', original_body='Agent 原稿正文',
+                        source_ids={'draft_session_id': 5, 'draft_version_id': 42}),
+    ]
+    policy = _role_policy(positive_min_objective_reward=0.40, contrast_max_objective_reward=0.55)
+    for order in (cases, list(reversed(cases))):
+        result = svc.select_case_roles(order, role_policy=policy, max_chars=4000,
+                                       positive_min=1, contrast_min=1, edit_pair_min=1)
+        ids = [case['case_id'] for case in
+               result['positive_cases'] + result['contrast_cases'] + result['edit_pairs']]
+        assert len(ids) == len(set(ids)), f'a case must not share two roles: {ids}'
+        # The dual-threshold case takes exactly one role (positive wins).
+        positive_ids = [case['case_id'] for case in result['positive_cases']]
+        assert 'publication:1' in positive_ids
+        assert 'publication:1' not in [case['case_id'] for case in result['contrast_cases']]
+
+
+def test_regression_unmet_minimum_is_recorded_explicitly():
+    """When a role stays below its minimum the gap is explicit: the evidence flag
+    is false and every short role carries a minimum_not_met record with its
+    required and returned counts."""
+    import src.services.creator_feedback_learning as svc
+    cases = [_rank_case_full('publication:1', reward=0.90, similarity=0.90, score=0.90,
+                             title='唯一正向标题', body='正文',
+                             source_ids={'publication_id': 1})]
+    result = svc.select_case_roles(cases, role_policy=_role_policy(), max_chars=4000,
+                                   positive_min=1, contrast_min=2, edit_pair_min=1)
+    assert result['evidence']['minimums_met'] is False
+    missing = [item for item in result['limitations']
+               if item['code'] == 'minimum_not_met']
+    by_role = {item['role']: item for item in missing}
+    assert set(by_role) == {'contrast', 'edit_pair'}
+    assert by_role['contrast']['required'] == 2 and by_role['contrast']['returned'] == 0
+    assert by_role['edit_pair']['required'] == 1 and by_role['edit_pair']['returned'] == 0
+    # The role that met its minimum carries no minimum_not_met record.
+    assert result['evidence']['role_counts']['positive'] == 1

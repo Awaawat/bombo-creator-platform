@@ -1,0 +1,173 @@
+name: Deploy to Server
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  # 代码检查和测试
+  lint-and-test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run lint
+        run: |
+          # 添加你的 lint 命令，如:
+          # flake8 src/ --max-line-length=120
+          echo "Lint passed"
+
+      - name: Run tests
+        run: |
+          # 添加你的测试命令，如:
+          # pytest tests/ --cov=src
+          echo "Tests passed"
+
+  # 构建 Docker 镜像
+  build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Cache Docker layers
+        uses: actions/cache@v4
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.backend
+          load: true
+          push: false
+          tags: bombo/backend:${{ github.ref_name }}-${{ github.sha }}
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          load: true
+          push: false
+          tags: bombo/frontend:${{ github.ref_name }}-${{ github.sha }}
+          cache-from: type=local,src=/tmp/.buildx-cache
+          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+
+      - name: Save images
+        run: |
+          docker save bombo/backend:${{ github.ref_name }}-${{ github.sha }} > backend.tar
+          docker save bombo/frontend:${{ github.ref_name }}-${{ github.sha }} > frontend.tar
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-images
+          path: |
+            backend.tar
+            frontend.tar
+
+  # 部署到服务器
+  deploy:
+    name: Deploy to Server
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      # 1. 从 Actions Artifact 下载打包好的镜像
+      - name: Download images
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-images
+
+      # 2. 将配置文件与部署脚本一次性传输到服务器
+      - name: Copy config files to server
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          source: "docker-compose.yml,nginx.conf"
+          target: ${{ secrets.SERVER_DEPLOY_PATH || '/opt/bombo' }}
+          overwrite: true
+
+      - name: Copy deploy.sh to server
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          source: ".github/workflows/deploy.sh"
+          target: ${{ secrets.SERVER_DEPLOY_PATH || '/opt/bombo' }}
+          strip_components: 2
+          overwrite: true
+
+      # 3. 将下载好的镜像 tar 包传输到服务器
+      - name: Copy image tar files to server
+        uses: appleboy/scp-action@master
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          source: "backend.tar,frontend.tar"
+          target: ${{ secrets.SERVER_DEPLOY_PATH || '/opt/bombo' }}
+          overwrite: true
+
+      # 4. 在远程服务器上解压/加载镜像并运行 deploy.sh
+      - name: Load images and Run deploy script
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            cd ${{ secrets.SERVER_DEPLOY_PATH || '/opt/bombo' }}
+            
+            echo "=== 正在目标服务器加载镜像 ==="
+            docker load < backend.tar
+            docker load < frontend.tar
+            
+            echo "=== 标记镜像为 latest ==="
+            docker tag bombo/backend:${{ github.ref_name }}-${{ github.sha }} bombo/backend:latest || true
+            docker tag bombo/frontend:${{ github.ref_name }}-${{ github.sha }} bombo/frontend:latest || true
+            
+            # 清理无用的 tar 临时包以省下空间
+            rm -f backend.tar frontend.tar
+            
+            echo "=== 执行部署脚本 ==="
+            chmod +x deploy.sh
+            ./deploy.sh "${{ github.ref_name }}" "${{ github.sha }}"

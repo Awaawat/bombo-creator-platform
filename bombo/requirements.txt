@@ -1,0 +1,44 @@
+# Web Framework
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+pydantic==2.5.3
+pydantic-settings==2.1.0
+
+# Database
+sqlalchemy==2.0.25
+psycopg2-binary==2.9.9
+alembic==1.13.1
+
+# Async
+asyncpg==0.29.0
+redis==5.0.1
+
+# Crawler
+aiohttp==3.9.1
+httpx==0.26.0
+bilibili-api-python>=16.0.0
+
+# AI
+google-generativeai==0.3.2
+openai==1.9.0
+
+# Task Scheduling
+apscheduler==3.10.4
+
+# Utils
+python-dotenv==1.0.0
+loguru==0.7.2
+numpy==1.26.3
+
+# Crypto (Fernet for API key storage)
+cryptography==42.0.5
+minio==7.2.18
+
+# Multipart form data
+python-multipart==0.0.7
+
+# Testing
+pytest==7.4.4
+pytest-asyncio==0.23.3
+pytest-cov==4.1.0
+httpx==0.26.0
