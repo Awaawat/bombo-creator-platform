@@ -1827,7 +1827,8 @@ class _CaseCandidateDB:
     """
 
     def __init__(self, *, publications=None, sources=None, sessions=None, versions=None,
-                 scores=None, image_links=None, image_sessions=None, session_owners=None):
+                 scores=None, image_links=None, image_sessions=None, session_owners=None,
+                 strategies=None):
         self.publications = list(publications or [])
         self.sources = list(sources or [])
         self.sessions = list(sessions or [])
@@ -1835,6 +1836,9 @@ class _CaseCandidateDB:
         self.scores = list(scores or [])
         self.image_links = list(image_links or [])
         self.image_sessions = list(image_sessions or [])
+        # The stored strategy of an account; the account is owned by a user, so
+        # the strategy row carries the owner of the account it belongs to.
+        self.strategies = list(strategies or [])
         # Draft session ownership of the user, across all of its accounts.
         self.session_owners = dict(session_owners or {})
         for row in self.sessions:
@@ -1881,6 +1885,11 @@ class _CaseCandidateDB:
                     'image_count': image_session['image_count'],
                 })
             return _FakeResult(rows)
+        if 'FROM account_strategies' in sql:
+            rows = [row for row in self.strategies
+                    if row['account_id'] == params['aid']
+                    and row['user_id'] == params['uid']]
+            return _FakeResult([{'strategy': row['strategy']} for row in rows])
         if 'FROM content_publications p' in sql:
             rows = [row for row in self.publications
                     if row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
@@ -4576,3 +4585,364 @@ def test_score_write_api_hides_an_internal_error(monkeypatch):
     assert 'INSERT' not in response.text
     assert 'secret.py' not in response.text
     assert 'Traceback' not in response.text
+
+
+# --- P0-B: the deterministic keyword similarity source of the case retrieval --
+
+
+def _similarity_case(case_id='publication:1', *, title=None, body=None,
+                     hashtags=None, objective='reach'):
+    """A candidate shaped like the T10.5.1 record, for the similarity tests."""
+    return {
+        'case_id': case_id,
+        'case_type': 'published_content',
+        'title': title,
+        'body': body,
+        'hashtags': hashtags,
+        'objective': objective,
+    }
+
+
+def test_case_similarity_target_needs_readable_words():
+    """A target without readable words has no token set, so nothing can be
+    compared at all."""
+    from src.services.creator_feedback_learning import (CASE_SIMILARITY_VERSION,
+                                                        case_similarity_target)
+    assert case_similarity_target(None) is None
+    assert case_similarity_target('   ') is None
+    assert case_similarity_target('，。！？') is None
+    target = case_similarity_target('周末备餐 快手菜')
+    assert target is not None
+    assert target['tokens']
+    assert target['version'] == CASE_SIMILARITY_VERSION
+
+
+def test_case_semantic_similarity_is_deterministic():
+    """The same target and the same case always produce the same value."""
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    case = _similarity_case(title='周末备餐 快手菜做法', body='三分钟搞定',
+                            hashtags=['快手菜'])
+    first = case_semantic_similarity(case, target)
+    second = case_semantic_similarity(case, target)
+    assert first is not None
+    assert first == second
+    # A second call with an equal, but not identical, target text is stable too.
+    other = case_similarity_target('周末备餐 快手菜')
+    assert case_semantic_similarity(case, other) == first
+
+
+def test_case_semantic_similarity_stays_in_the_unit_domain():
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    on_topic = _similarity_case(title='周末备餐 快手菜做法', body='三分钟搞定',
+                                hashtags=['快手菜'])
+    off_topic = _similarity_case(title='城市摄影展', body='年度风光记录')
+    for case in (on_topic, off_topic):
+        value = case_semantic_similarity(case, target)
+        if value is not None:
+            assert 0.0 <= value <= 1.0
+
+
+def test_similar_content_scores_above_unrelated_content():
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    on_topic = _similarity_case(title='周末备餐 快手菜做法', body='三分钟搞定',
+                                hashtags=['快手菜'])
+    off_topic = _similarity_case(title='城市摄影展', body='年度风光记录',
+                                hashtags=['摄影'])
+    on_topic_score = case_semantic_similarity(on_topic, target)
+    off_topic_score = case_semantic_similarity(off_topic, target)
+    assert on_topic_score is not None
+    assert off_topic_score is None or on_topic_score > off_topic_score
+
+
+def test_case_without_content_keeps_the_similarity_missing():
+    """An empty case or a missing target keeps the similarity missing; it is
+    never faked as 0 and never faked as 1."""
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    empty = _similarity_case(title=None, body=None, hashtags=None)
+    assert case_semantic_similarity(empty, target) is None
+    assert case_semantic_similarity(_similarity_case(title='周末备餐'), None) is None
+
+
+def test_similarity_below_the_floor_stays_missing():
+    """A case that does not match the target at all has no similarity; a
+    non-match is not a similarity of 0."""
+    from src.services.creator_feedback_learning import (CASE_SIMILARITY_MIN_SCORE,
+                                                        case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    unrelated = _similarity_case(title='城市摄影展', body='年度风光记录')
+    assert CASE_SIMILARITY_MIN_SCORE > 0
+    assert case_semantic_similarity(unrelated, target) is None
+
+
+def test_similarity_is_independent_of_the_candidate_order():
+    from src.services.creator_feedback_learning import (case_semantic_similarities,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 快手菜')
+    first = _similarity_case('publication:1', title='周末备餐 快手菜做法',
+                              body='三分钟搞定', hashtags=['快手菜'])
+    second = _similarity_case('publication:2', title='城市摄影展', body='年度风光记录')
+    forward = case_semantic_similarities([first, second], target)
+    backward = case_semantic_similarities([second, first], target)
+    assert forward == backward
+    assert set(forward) == {'publication:1'}
+
+
+def test_similarity_handles_mixed_language_and_emoji():
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('Weekend meal prep 🍱 周末备餐 quick dinner')
+    case = _similarity_case(title='Weekend meal prep 🍱✨ quick dinner',
+                            body='给上班族的快手菜 🍜', hashtags=['快手菜', 'mealprep'])
+    value = case_semantic_similarity(case, target)
+    assert value is not None
+    assert 0.0 <= value <= 1.0
+
+
+def test_hashtag_component_rewards_the_same_tag():
+    """A tag of the target is a comparable part of the case, so the same tag
+    raises the similarity of the case."""
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('周末备餐 #快手菜')
+    with_tag = _similarity_case(title='周末备餐', body='三分钟搞定', hashtags=['快手菜'])
+    without_tag = _similarity_case(title='周末备餐', body='三分钟搞定', hashtags=['探店'])
+    tagged = case_semantic_similarity(with_tag, target)
+    untagged = case_semantic_similarity(without_tag, target)
+    assert tagged is not None and untagged is not None
+    assert tagged > untagged
+
+
+def test_objective_component_follows_the_target_metric():
+    """The goal of the target text decides which objective a case has to
+    carry to be aligned with it."""
+    from src.services.creator_feedback_learning import (case_semantic_similarity,
+                                                        case_similarity_target)
+    target = case_similarity_target('本周目标涨粉')
+    aligned = _similarity_case(title='涨粉经验', body='涨粉经验分享',
+                               hashtags=[], objective='followers')
+    other = _similarity_case(title='涨粉经验', body='涨粉经验分享',
+                              hashtags=[], objective='reach')
+    aligned_score = case_semantic_similarity(aligned, target)
+    other_score = case_semantic_similarity(other, target)
+    assert aligned_score is not None and other_score is not None
+    assert aligned_score > other_score
+
+
+def test_rank_candidate_cases_uses_the_computed_similarity():
+    """The computed similarity is a real ranking component: the case that
+    writes about the target wins over the case that does not."""
+    from src.services.creator_feedback_learning import (case_semantic_similarities,
+                                                        case_similarity_target,
+                                                        rank_candidate_cases)
+    target = case_similarity_target('周末备餐 快手菜')
+    off_topic = _similarity_case('publication:1', title='周末城市摄影展',
+                                  body='年度周末风光记录', hashtags=['摄影'])
+    on_topic = _similarity_case('publication:2', title='周末备餐 快手菜做法',
+                                body='三分钟搞定', hashtags=['快手菜'])
+    similarity = case_semantic_similarities([off_topic, on_topic], target)
+    assert similarity['publication:2'] > similarity['publication:1']
+    ranked = rank_candidate_cases([off_topic, on_topic], semantic_similarity=similarity)
+    assert ranked[0]['case_id'] == 'publication:2'
+    assert ranked[0]['components']['semantic_similarity'] == pytest.approx(
+        similarity['publication:2'])
+    # Without the similarity only the diversity decides, so the order changes.
+    without = rank_candidate_cases([off_topic, on_topic])
+    assert without[0]['case_id'] != ranked[0]['case_id']
+
+
+def test_select_case_roles_produces_contrast_cases_from_a_real_similarity():
+    """A case that writes about the target and performs weakly is a contrast
+    case as soon as it carries a similarity."""
+    from src.services.creator_feedback_learning import select_case_roles
+    case = _role_case('publication:8', reward=0.2, similarity=0.6,
+                      title='用户定稿标题', body='用户定稿正文')
+    package = select_case_roles([case], role_policy=_role_policy(), max_chars=4000)
+    assert [item['case_id'] for item in package['contrast_cases']] == ['publication:8']
+    assert package['evidence']['role_counts']['contrast'] == 1
+
+
+def test_retrieve_account_cases_computes_the_similarity_from_the_target_text():
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[
+            _candidate_publication(7, title='高表现发布',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_publication(8, title='待修改发布',
+                                   published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+        sessions=[{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        sources=[_candidate_source(8, session_id=5, version_id=42)],
+        versions=[
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文', hashtags=[]),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+        scores=[
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, metric_name='views',
+                             normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+        ],
+    )
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time(),
+        target_text='用户定稿标题 用户定稿正文')
+    similarities = {case['case_id']: case['components']['semantic_similarity']
+                    for case in result['cases']}
+    assert similarities['publication:8'] is not None
+    assert 0.0 < similarities['publication:8'] <= 1.0
+    # The unrelated publication keeps the missing value.
+    assert similarities['publication:7'] is None
+    assert result['evidence']['similarity_source'] == 'target_text'
+
+
+def test_retrieve_account_cases_keeps_the_caller_similarity_mapping():
+    """The caller's own mapping stays the source of the component; the target
+    text never overwrites it."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, published_at=datetime(2026, 1, 10, tzinfo=timezone.utc))])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time(),
+        semantic_similarity={'publication:7': 0.3}, target_text='历史发布标题')
+    assert result['cases'][0]['components']['semantic_similarity'] == pytest.approx(0.3)
+    assert result['evidence']['similarity_source'] == 'caller_mapping'
+
+
+def test_retrieve_account_cases_reports_a_missing_similarity_target():
+    """Without a target the similarity stays missing and the retrieval says so."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(publications=[
+        _candidate_publication(7, published_at=datetime(2026, 1, 10, tzinfo=timezone.utc))])
+    result = retrieve_account_cases(
+        db, user_id=11, account_id=21, reference_time=_retrieval_reference_time())
+    assert result['cases'][0]['components']['semantic_similarity'] is None
+    assert result['evidence']['similarity_source'] is None
+    codes = {item['code'] for item in result['limitations']}
+    assert 'missing_similarity_target' in codes
+
+
+def test_account_goal_target_text_is_bound_to_the_account_and_the_user():
+    """The goal text of the account is read for the owner of the account only."""
+    from src.services.creator_feedback_learning import account_goal_target_text
+    db = _CaseCandidateDB(strategies=[
+        {'account_id': 21, 'user_id': 11,
+         'strategy': {'target_audience': ['上班族'],
+                      'core_values': [{'name': '快手菜'}],
+                      'content_directions': ['周末备餐'],
+                      'business_objectives': ['涨粉'],
+                      'tone': '口语化'}}])
+    text = account_goal_target_text(db, user_id=11, account_id=21)
+    assert text is not None
+    assert '快手菜' in text
+    assert '周末备餐' in text
+    # The style fields are not part of the goal of the comparison.
+    assert '口语化' not in text
+    # Another account or another user has no goal text of this account.
+    assert account_goal_target_text(db, user_id=11, account_id=99) is None
+    assert account_goal_target_text(db, user_id=999, account_id=21) is None
+
+
+def test_account_goal_target_text_is_missing_without_a_strategy():
+    from src.services.creator_feedback_learning import account_goal_target_text
+    db = _CaseCandidateDB()
+    assert account_goal_target_text(db, user_id=11, account_id=21) is None
+
+
+def _case_goal_db(**overrides):
+    """One account with a stored strategy and a case that writes about it."""
+    fixtures = {
+        'publications': [
+            _candidate_publication(7, title='高表现发布',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_publication(9, title='待修改发布',
+                                   published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+        'sessions': [{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        'sources': [_candidate_source(9, session_id=5, version_id=42)],
+        'versions': [
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文', hashtags=[]),
+            _candidate_version(42, session_id=5, source='user', title='周末快手菜三分钟',
+                               body='上班族也能做的快手菜', hashtags=['快手菜'],
+                               parent_version_id=40),
+        ],
+        'scores': [
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=9, metric_name='views',
+                             normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+        ],
+        'strategies': [
+            {'account_id': 21, 'user_id': 11,
+             'strategy': {'target_audience': ['上班族'],
+                          'core_values': [{'name': '上班族快手菜'}],
+                          'content_directions': ['周末快手菜'],
+                          'business_objectives': []}},
+        ],
+    }
+    fixtures.update(overrides)
+    return _CaseRetrievalAPIDB(**fixtures)
+
+
+def test_case_retrieval_api_reaches_contrast_cases_with_the_account_goal(monkeypatch):
+    """The account's own goal is the target of the comparison, so the contrast
+    role is reachable without any extra parameter."""
+    db = _case_goal_db()
+    client = _case_retrieval_client(monkeypatch, db)
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                           params=_case_retrieval_params())
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [case['case_id'] for case in payload['contrast_cases']] == ['publication:9']
+    assert 'publication:7' in [case['case_id'] for case in payload['positive_cases']]
+    retrieval_evidence = payload['evidence']['retrieval']
+    assert retrieval_evidence['similarity_source'] == 'target_text'
+    assert retrieval_evidence['target_source'] == 'account_goal'
+
+
+def test_case_retrieval_api_reaches_contrast_cases_with_an_explicit_target(monkeypatch):
+    """An explicit target of the current generation wins over the account goal
+    and reaches the contrast role as well."""
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+    response = client.get(
+        '/api/creator/accounts/21/case-retrieval',
+        params=_case_retrieval_params(target_text='用户定稿标题 用户定稿正文 小红书'))
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [case['case_id'] for case in payload['contrast_cases']] == ['publication:8']
+    retrieval_evidence = payload['evidence']['retrieval']
+    assert retrieval_evidence['similarity_source'] == 'target_text'
+    assert retrieval_evidence['target_source'] == 'explicit_target'
+
+
+def test_case_retrieval_api_reports_the_missing_target_without_a_goal(monkeypatch):
+    """Without a target the retrieval stays honest: no similarity, no invented
+    contrast case."""
+    db = _case_retrieval_db()
+    client = _case_retrieval_client(monkeypatch, db)
+    response = client.get('/api/creator/accounts/21/case-retrieval',
+                           params=_case_retrieval_params())
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['contrast_cases'] == []
+    retrieval_evidence = payload['evidence']['retrieval']
+    assert retrieval_evidence['similarity_source'] is None
+    assert retrieval_evidence['target_source'] == 'none'
+    codes = {item['code'] for item in payload['limitations']}
+    assert 'missing_similarity_target' in codes

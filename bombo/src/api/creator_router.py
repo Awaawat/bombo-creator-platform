@@ -854,12 +854,18 @@ def retrieve_cases_for_account(
     edit_pair_min: int = Query(1, ge=0, le=5),
     edit_pair_max: int = Query(2, ge=0, le=5),
     role_policy: Optional[str] = None,
+    target_text: Optional[str] = Query(None, max_length=2000),
 ):
     """Return the account's own cases, classified into the three model roles.
 
     The result is the service package: positive_cases, contrast_cases,
     edit_pairs, evidence and limitations. It never carries the user id, the
     account id, a token, an API key or an internal error text.
+
+    target_text is the goal of the current generation. It is the text the
+    deterministic keyword similarity compares the cases with; without it the
+    goal of the account itself is used, and without a goal the similarity stays
+    missing instead of being invented.
     """
     mapping = _case_objective_mapping(objective_mapping)
     policy = _case_role_policy(role_policy)
@@ -873,6 +879,12 @@ def retrieve_cases_for_account(
     with get_db_session() as db:
         account_owned(db, account_id, uid)
         try:
+            target = (target_text or '').strip() or None
+            target_source = 'explicit_target'
+            if target is None:
+                target = feedback_learning.account_goal_target_text(
+                    db, user_id=uid, account_id=account_id)
+                target_source = 'account_goal' if target else 'none'
             package = feedback_learning.retrieve_account_case_package(
                 db, user_id=uid, account_id=account_id,
                 objective_mapping=mapping,
@@ -883,7 +895,11 @@ def retrieve_cases_for_account(
                 max_chars=max_chars,
                 positive_min=positive_min, positive_max=positive_max,
                 contrast_min=contrast_min, contrast_max=contrast_max,
-                edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max)
+                edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+                target_text=target)
+            # The provenance of the target stays visible in the evidence; a
+            # target without readable words keeps the similarity missing.
+            package['evidence']['retrieval']['target_source'] = target_source
         except HTTPException:
             raise
         except ValueError as error:

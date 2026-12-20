@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict
 from uuid import uuid4
@@ -1385,6 +1386,304 @@ def _rank_case_total(similarity, reward, freshness, confidence, diversity) -> fl
     return total if present else None
 
 
+# The deterministic keyword similarity source of the case retrieval.
+#
+# The similarity answers one question: how close is a stored case to the goal
+# of the current generation? It compares the text that really exists - the
+# target text of the caller (or the goal of the account) on one side, the
+# title, the body and the hashtags of the case on the other side. The source
+# is deterministic, explainable and dependency free: no vector, no embedding,
+# no model call and no schema change.
+#
+# A similarity that cannot be computed stays missing (None). It is never faked
+# as 0 and never faked as 1.
+
+CASE_SIMILARITY_VERSION = 'case-similarity-1'
+
+# The weights of the four comparable components. They are a service
+# configuration, not a hidden constant of the algorithm: they sum to 1.0 and a
+# component that cannot be computed drops out and the rest is renormalized.
+CASE_SIMILARITY_WEIGHTS = {
+    'title': 0.35,
+    'body': 0.30,
+    'hashtag': 0.20,
+    'objective': 0.15,
+}
+
+# A similarity below this floor carries no information: the case keeps a
+# missing similarity instead of being reported as an unrelated case.
+CASE_SIMILARITY_MIN_SCORE = 0.05
+
+# The number of decimals of a reported similarity.
+CASE_SIMILARITY_ROUNDING = 6
+
+# The strategy fields that describe what the account writes about. The style
+# fields (tone, visual style, forbidden patterns) are not part of the goal of
+# the comparison and stay out of the target text.
+CASE_SIMILARITY_TARGET_FIELDS = (
+    'target_audience', 'identity', 'core_values', 'value_carriers',
+    'content_directions', 'business_objectives',
+)
+
+# The words of the four business objectives. They detect the goal of the
+# target text and compare it with the objective of a case.
+CASE_SIMILARITY_OBJECTIVE_WORDS = {
+    'reach': ('曝光', '流量', '播放', '浏览', '点击', '阅读'),
+    'followers': ('涨粉', '粉丝', '关注', '订阅'),
+    'leads': ('线索', '咨询', '留资', '私信', '表单', '获客'),
+    'revenue': ('成交', '订单', '营收', '收入', '付费', '转化', '变现'),
+}
+
+# The word forms of the two languages: a latin word is a word, a chinese run
+# is cut into overlapping two character words.
+_SIM_LATIN_RUN = re.compile(r'[a-z0-9]+')
+_SIM_CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
+_SIM_HASHTAG = re.compile(r'#([^\s#]+)')
+_SIM_KEEP = re.compile(r'[^0-9a-z\u4e00-\u9fff#]+')
+
+# The function words carry no topic information and are dropped.
+_SIM_STOP_TOKENS = frozenset({
+    'the', 'and', 'for', 'with', 'this', 'that', 'from', 'you', 'your', 'our',
+    '我们', '你们', '他们', '这个', '那个', '这些', '那些', '可以', '就是',
+    '因为', '所以', '但是', '如果', '这样', '那样', '什么', '怎么', '已经',
+    '还有', '以及', '不是',
+})
+
+
+def _sim_normalize_text(value) -> str:
+    """The comparable form of one text: lower case, no punctuation, no emoji."""
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        value = str(value)
+    value = value.casefold()
+    value = _SIM_KEEP.sub(' ', value)
+    return ' '.join(value.split())
+
+
+def _sim_text_tokens(value) -> frozenset:
+    """The topic words of one text.
+
+    A latin word is one word, a chinese run is cut into overlapping two
+    character words, so that a word order does not change the result. The
+    result never depends on the order of the words.
+    """
+    tokens: set = set()
+    for word in _sim_normalize_text(value).split():
+        for run in _SIM_LATIN_RUN.findall(word):
+            tokens.add(run)
+        for run in _SIM_CJK_RUN.findall(word):
+            if len(run) == 1:
+                tokens.add(run)
+            else:
+                for index in range(len(run) - 1):
+                    tokens.add(run[index:index + 2])
+    return frozenset(token for token in tokens if token not in _SIM_STOP_TOKENS)
+
+
+def _sim_hashtag_words(value) -> list:
+    """The raw tag words of a text or of a hashtag list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [word for word in _SIM_HASHTAG.findall(value) if word]
+    if isinstance(value, (list, tuple)):
+        words = []
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            item = item.strip()
+            if item.startswith('#'):
+                item = item[1:]
+            if item:
+                words.append(item)
+        return words
+    return []
+
+
+def _sim_hashtag_tokens(value) -> frozenset:
+    """The topic words of the tags of a text or of a hashtag list."""
+    tokens: set = set()
+    for word in _sim_hashtag_words(value):
+        tokens |= _sim_text_tokens(word)
+    return frozenset(tokens)
+
+
+def _sim_objective_metric(text: str) -> str | None:
+    """The business objective the text is about, or None when it names none."""
+    normalized = _sim_normalize_text(text)
+    for metric in OBJECTIVE_KEYS:
+        for word in CASE_SIMILARITY_OBJECTIVE_WORDS.get(metric, ()):
+            if word in normalized:
+                return metric
+    return None
+
+
+def case_similarity_target(target_text: str | None = None) -> dict | None:
+    """The comparison target of one retrieval.
+
+    The target is the token set of the goal of the current generation. A
+    target without readable words has no token set at all and is reported as
+    missing: there is nothing to compare with.
+    """
+    if target_text is None:
+        return None
+    if not isinstance(target_text, str):
+        target_text = str(target_text)
+    text = target_text.strip()
+    if not text:
+        return None
+    tokens = _sim_text_tokens(text)
+    if not tokens:
+        return None
+    hashtag_words = _sim_hashtag_words(text)
+    hashtag_tokens: frozenset = frozenset()
+    for word in hashtag_words:
+        hashtag_tokens |= _sim_text_tokens(word)
+    return {
+        'version': CASE_SIMILARITY_VERSION,
+        'text': text,
+        'tokens': tokens,
+        'hashtag_tokens': hashtag_tokens,
+        'objective': _sim_objective_metric(text),
+    }
+
+
+def _sim_objective_component(candidate: dict, target: dict) -> float | None:
+    """How well the objective of the case matches the goal of the target.
+
+    The component is missing when the target names no business objective. It
+    is 1.0 when the case carries that objective, and 0.0 when the case was
+    measured for another objective. A case without an objective of its own is
+    compared by its own text.
+    """
+    target_metric = target.get('objective')
+    if not target_metric:
+        return None
+    candidate_metric = candidate.get('objective')
+    if isinstance(candidate_metric, str):
+        candidate_metric = candidate_metric.strip().lower()
+        if candidate_metric in CASE_SIMILARITY_OBJECTIVE_WORDS:
+            # The case was measured for a known objective, so that objective is
+            # the goal of the case.
+            return 1.0 if candidate_metric == target_metric else 0.0
+    text = ' '.join(part for part in (candidate.get('title'), candidate.get('body'))
+                    if isinstance(part, str))
+    normalized = _sim_normalize_text(text)
+    for word in CASE_SIMILARITY_OBJECTIVE_WORDS.get(target_metric, ()):
+        if word in normalized:
+            return 1.0
+    return 0.0
+
+
+def case_semantic_similarity(candidate: dict, target: dict | None) -> float | None:
+    """The similarity of one case to the target, in [0, 1], or None.
+
+    The score is the weighted mean of the four comparable components: the
+    title, the body, the tags and the business objective. A component that
+    cannot be computed drops out and the rest is renormalized, so the score
+    never depends on a component that nobody could provide. A score below
+    CASE_SIMILARITY_MIN_SCORE carries no information and stays missing.
+    """
+    if not isinstance(target, dict):
+        return None
+    target_tokens = target.get('tokens')
+    if not target_tokens:
+        return None
+    title_tokens = _sim_text_tokens(candidate.get('title'))
+    body_tokens = _sim_text_tokens(candidate.get('body'))
+    hashtag_tokens = _sim_hashtag_tokens(candidate.get('hashtags'))
+    if not (title_tokens or body_tokens or hashtag_tokens):
+        return None
+    total = len(target_tokens)
+    components = {
+        'title': len(target_tokens & title_tokens) / total,
+        'body': len(target_tokens & body_tokens) / total,
+        'hashtag': None,
+        'objective': _sim_objective_component(candidate, target),
+    }
+    target_hashtags = target.get('hashtag_tokens') or frozenset()
+    if target_hashtags:
+        components['hashtag'] = len(target_hashtags & hashtag_tokens) / len(target_hashtags)
+    value = 0.0
+    weight = 0.0
+    for name, part in CASE_SIMILARITY_WEIGHTS.items():
+        component = components.get(name)
+        if component is None:
+            continue
+        value += part * component
+        weight += part
+    if weight <= 0.0:
+        return None
+    score = value / weight
+    if score < CASE_SIMILARITY_MIN_SCORE:
+        return None
+    return round(min(1.0, max(0.0, score)), CASE_SIMILARITY_ROUNDING)
+
+
+def case_semantic_similarities(candidates, target: dict | None) -> dict:
+    """The similarity of every candidate to the target, keyed by case id.
+
+    Only a candidate with a computed similarity is in the result; a candidate
+    without one stays missing for the ranking.
+    """
+    if not isinstance(target, dict):
+        return {}
+    similarities: dict = {}
+    for candidate in candidates or []:
+        if not isinstance(candidate, dict):
+            continue
+        case_id = candidate.get('case_id')
+        if not case_id:
+            continue
+        value = case_semantic_similarity(candidate, target)
+        if value is not None:
+            similarities[case_id] = value
+    return similarities
+
+
+def account_goal_target_text(db, *, user_id: int, account_id: int) -> str | None:
+    """The goal text of the account: the strategy of the account, flattened.
+
+    The read is account scoped and read-only. Only the fields that describe
+    what the account writes about are part of the goal; the style fields are
+    left out. An account without a strategy has no goal text.
+    """
+    row = db.execute(text("""
+        SELECT s.strategy
+        FROM account_strategies s
+        JOIN creator_accounts a ON a.id = s.account_id
+        WHERE s.account_id = :aid AND a.user_id = :uid
+    """), {'uid': user_id, 'aid': account_id}).mappings().first()
+    if row is None:
+        return None
+    strategy = row['strategy'] if 'strategy' in row.keys() else None
+    if isinstance(strategy, str):
+        try:
+            strategy = json.loads(strategy)
+        except ValueError:
+            return None
+    if not isinstance(strategy, dict):
+        return None
+    parts: list = []
+    for field in CASE_SIMILARITY_TARGET_FIELDS:
+        value = strategy.get(field)
+        if isinstance(value, str):
+            if value.strip():
+                parts.append(value.strip())
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, dict):
+                    name = item.get('name')
+                    if isinstance(name, str) and name.strip():
+                        parts.append(name.strip())
+                elif isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+    if not parts:
+        return None
+    return ' '.join(parts)
+
+
 # T10.5.3 account case retrieval service entry
 CASE_RETRIEVAL_VERSION = 'case-retrieval-1'
 
@@ -1448,7 +1747,8 @@ def _retrieval_case_payload(record) -> dict:
 
 
 def _retrieval_evidence(cases, *, candidate_count: int, eligible_count: int,
-                        future_count: int, foreign_count: int, cutoff) -> dict:
+                        future_count: int, foreign_count: int, cutoff,
+                        similarity_source: str | None = None) -> dict:
     """Report the real state of the returned sample.
 
     The sample counts, the maturity distribution, the time range and the
@@ -1495,6 +1795,10 @@ def _retrieval_evidence(cases, *, candidate_count: int, eligible_count: int,
             for name in _RETRIEVAL_COMPONENTS},
         'filtered': {'future_cases': future_count, 'foreign_account_cases': foreign_count},
         'reference_time': cutoff.isoformat(),
+        # Where the semantic similarity of the ranking came from: the caller's
+        # own mapping, the computed keyword similarity of a target text, or
+        # nothing at all when no target was available.
+        'similarity_source': similarity_source,
     }
 
 
@@ -1523,6 +1827,11 @@ def _retrieval_limitations(cases, evidence: dict) -> list[dict]:
             'code': 'missing_semantic_similarity',
             'message': (f'{missing_similarity} 条返回案例缺少语义相似度，'
                         '相关性分量未参与排序。')})
+    if evidence.get('similarity_source') is None:
+        limitations.append({
+            'code': 'missing_similarity_target',
+            'message': ('本次检索没有可比对的目标描述，'
+                        '语义相似度分量未参与排序。')})
     missing_objective = availability['objective_reward']['missing']
     if missing_objective:
         limitations.append({
@@ -1568,7 +1877,8 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
                             retrieval_limit: int = 10,
                             reference_time=None,
                             semantic_similarity=None,
-                            diversity_groups=None) -> dict:
+                            diversity_groups=None,
+                            target_text: str | None = None) -> dict:
     """Retrieve the account's own case sample: candidates -> ranking -> cut.
 
     The entry composes the two existing layers: the account-scoped candidate
@@ -1581,8 +1891,13 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
     Everything is bound to the caller's user_id and account_id, so content of
     another account or user can never appear in the result. The read is
     read-only and never calls an external model: the semantic similarity is
-    only the caller's deterministic seam, and a case without one keeps that
-    component explicitly missing.
+    either the caller's own deterministic seam or the deterministic keyword
+    similarity of the target text, and a case without one keeps that component
+    explicitly missing.
+
+    target_text is the goal of the current generation. It is the text the
+    deterministic keyword similarity compares every candidate with; a target
+    without readable words produces no similarity at all.
 
     reference_time is the as-of moment of the read: it is the cutoff of the
     candidate read and the reference of the freshness component. A case whose
@@ -1591,8 +1906,9 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
 
     Returns a dict with:
     - cases: the ranked cases, at most retrieval_limit of them.
-    - evidence: sample counts, maturity distribution, time range and the
-      component availability of the returned sample.
+    - evidence: sample counts, maturity distribution, time range, the
+      component availability of the returned sample and the source of the
+      semantic similarity.
     - limitations: what the sample cannot support (missing components,
       insufficient sample, filtered future data).
     - retrieval_version: the version label of this retrieval entry.
@@ -1627,8 +1943,20 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
             continue
         eligible.append(case)
 
+    similarity_map = dict(semantic_similarity or {})
+    similarity_source = 'caller_mapping' if similarity_map else None
+    if not similarity_map:
+        target = case_similarity_target(target_text)
+        if target is not None:
+            similarity_source = 'target_text'
+            similarity_map = case_semantic_similarities(eligible, target)
+    for case in eligible:
+        # The similarity of a case that could not be compared stays explicitly
+        # missing; it is never faked as 0 and never faked as 1.
+        case['semantic_similarity'] = similarity_map.get(case['case_id'])
+
     ranked = rank_candidate_cases(
-        eligible, semantic_similarity=semantic_similarity, reference_time=cutoff,
+        eligible, semantic_similarity=similarity_map, reference_time=cutoff,
         objective_mapping=objective_mapping, diversity_groups=diversity_groups)
     selected = ranked[:retrieval_limit]
 
@@ -1640,7 +1968,8 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
 
     evidence = _retrieval_evidence(
         cases, candidate_count=len(candidates), eligible_count=len(eligible),
-        future_count=future_count, foreign_count=foreign_count, cutoff=cutoff)
+        future_count=future_count, foreign_count=foreign_count, cutoff=cutoff,
+        similarity_source=similarity_source)
     limitations = _retrieval_limitations(cases, evidence)
     return {
         'cases': cases,
@@ -2184,6 +2513,7 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
                                   reference_time=None,
                                   semantic_similarity=None,
                                   diversity_groups=None,
+                                  target_text: str | None = None,
                                   role_policy: dict,
                                   max_chars: int,
                                   retrieval_limit: int = MAX_RETRIEVAL_LIMIT,
@@ -2203,6 +2533,9 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
     limitations only. The user id, the account id, a token and any database
     error text never leave the service.
 
+    target_text is the goal of the current generation; it is the text the
+    deterministic keyword similarity compares every candidate with.
+
     Returns a dict with:
     - positive_cases / contrast_cases / edit_pairs: the allowlisted cases of
       every role.
@@ -2216,7 +2549,8 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
         objective_mapping=objective_mapping,
         publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
         retrieval_limit=retrieval_limit, reference_time=reference_time,
-        semantic_similarity=semantic_similarity, diversity_groups=diversity_groups)
+        semantic_similarity=semantic_similarity, diversity_groups=diversity_groups,
+        target_text=target_text)
     selection = select_case_roles(
         retrieval['cases'], role_policy=role_policy, max_chars=max_chars,
         positive_min=positive_min, positive_max=positive_max,
