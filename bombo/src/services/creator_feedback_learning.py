@@ -1870,23 +1870,22 @@ def _retrieval_limitations(cases, evidence: dict) -> list[dict]:
     return limitations
 
 
-def retrieve_account_cases(db, *, user_id: int, account_id: int,
-                            objective_mapping=None,
-                            publication_limit: int = 20,
-                            edit_pair_limit: int = 10,
-                            retrieval_limit: int = 10,
-                            reference_time=None,
-                            semantic_similarity=None,
-                            diversity_groups=None,
-                            target_text: str | None = None) -> dict:
-    """Retrieve the account's own case sample: candidates -> ranking -> cut.
+def _retrieve_case_pool(db, *, user_id: int, account_id: int,
+                        objective_mapping=None,
+                        publication_limit: int = 20,
+                        edit_pair_limit: int = 10,
+                        reference_time=None,
+                        semantic_similarity=None,
+                        diversity_groups=None,
+                        target_text: str | None = None) -> dict:
+    """Read and rank the account's own cases: the candidate pool of the roles.
 
-    The entry composes the two existing layers: the account-scoped candidate
-    read (T10.5.1) and the deterministic ranking (T10.5.2). The order is
-    fixed - read the candidates, drop the ones that do not belong to the
-    account or that are dated after the reference moment, rank the rest, and
-    only then cut the result to retrieval_limit. The cut never happens before
-    the ranking.
+    The pool holds every eligible case of the account, ranked, and it is NOT
+    cut here. A cut before the role classification would let the best ranked
+    cases of one role push the cases of the other roles out of the pool, so
+    the role quotas would be decided by the ranking instead of by the role
+    policy. The cut is the caller's decision and is applied after the roles
+    are chosen.
 
     Everything is bound to the caller's user_id and account_id, so content of
     another account or user can never appear in the result. The read is
@@ -1895,23 +1894,11 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
     similarity of the target text, and a case without one keeps that component
     explicitly missing.
 
-    target_text is the goal of the current generation. It is the text the
-    deterministic keyword similarity compares every candidate with; a target
-    without readable words produces no similarity at all.
-
-    reference_time is the as-of moment of the read: it is the cutoff of the
-    candidate read and the reference of the freshness component. A case whose
-    own time basis is later than the reference time is a future observation and
-    is filtered out; the count stays visible in the evidence and limitations.
-
     Returns a dict with:
-    - cases: the ranked cases, at most retrieval_limit of them.
-    - evidence: sample counts, maturity distribution, time range, the
-      component availability of the returned sample and the source of the
+    - cases: the ranked cases of the pool, in rank order.
+    - counts: the candidate, eligible and filtered counters of the read.
+    - cutoff / similarity_source: the reference moment and the source of the
       semantic similarity.
-    - limitations: what the sample cannot support (missing components,
-      insufficient sample, filtered future data).
-    - retrieval_version: the version label of this retrieval entry.
     """
     if user_id is None or account_id is None:
         raise ValueError('user_id and account_id are required')
@@ -1919,8 +1906,6 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
         'publication_limit', publication_limit, MAX_PUBLICATION_LIMIT, minimum=0)
     edit_pair_limit = _retrieval_check_limit(
         'edit_pair_limit', edit_pair_limit, MAX_EDIT_PAIR_LIMIT, minimum=0)
-    retrieval_limit = _retrieval_check_limit(
-        'retrieval_limit', retrieval_limit, MAX_RETRIEVAL_LIMIT, minimum=1)
     cutoff = _case_cutoff(reference_time)
 
     candidates = list_account_case_candidates(
@@ -1958,28 +1943,111 @@ def retrieve_account_cases(db, *, user_id: int, account_id: int,
     ranked = rank_candidate_cases(
         eligible, semantic_similarity=similarity_map, reference_time=cutoff,
         objective_mapping=objective_mapping, diversity_groups=diversity_groups)
-    selected = ranked[:retrieval_limit]
 
     by_case_id = {case['case_id']: case for case in eligible}
     cases = []
-    for entry in selected:
+    for entry in ranked:
         record = by_case_id.get(entry['case_id']) or {}
         cases.append({**entry, **_retrieval_case_payload(record)})
 
-    evidence = _retrieval_evidence(
-        cases, candidate_count=len(candidates), eligible_count=len(eligible),
-        future_count=future_count, foreign_count=foreign_count, cutoff=cutoff,
-        similarity_source=similarity_source)
-    limitations = _retrieval_limitations(cases, evidence)
     return {
         'cases': cases,
-        'evidence': evidence,
-        'limitations': limitations,
+        'counts': {'candidate_count': len(candidates),
+                   'eligible_count': len(eligible),
+                   'future_count': future_count,
+                   'foreign_count': foreign_count},
+        'cutoff': cutoff,
+        'similarity_source': similarity_source,
+        'reference_time': cutoff.isoformat(),
         'retrieval_version': CASE_RETRIEVAL_VERSION,
         'ranking_version': CASE_RANKING_VERSION,
+    }
+
+
+def _retrieval_result(pool: dict, cases: list[dict]) -> dict:
+    """The evidence and the limitations of one retrieval over a case list.
+
+    The counters of the read (candidates, eligible, filtered) always describe
+    the whole read; the sample counts, the maturity distribution and the
+    component availability describe the cases the caller actually looks at.
+    """
+    evidence = _retrieval_evidence(
+        cases, candidate_count=pool['counts']['candidate_count'],
+        eligible_count=pool['counts']['eligible_count'],
+        future_count=pool['counts']['future_count'],
+        foreign_count=pool['counts']['foreign_count'],
+        cutoff=pool['cutoff'], similarity_source=pool['similarity_source'])
+    limitations = _retrieval_limitations(cases, evidence)
+    return {'cases': cases, 'evidence': evidence, 'limitations': limitations}
+
+
+def retrieve_account_cases(db, *, user_id: int, account_id: int,
+                            objective_mapping=None,
+                            publication_limit: int = 20,
+                            edit_pair_limit: int = 10,
+                            retrieval_limit: int = 10,
+                            reference_time=None,
+                            semantic_similarity=None,
+                            diversity_groups=None,
+                            target_text: str | None = None) -> dict:
+    """Retrieve the account's own case sample: candidates -> ranking -> cut.
+
+    The entry composes the two existing layers: the account-scoped candidate
+    read (T10.5.1) and the deterministic ranking (T10.5.2). The order is
+    fixed - read the candidates, drop the ones that do not belong to the
+    account or that are dated after the reference moment, rank the rest, and
+    only then cut the result to retrieval_limit. The cut never happens before
+    the ranking.
+
+    The cut of this entry is the cut of the ranked list itself: retrieval_limit
+    is the number of cases this entry returns. The role selection does not work
+    on this cut - it works on the uncut candidate pool (see
+    retrieve_account_case_package), so the role quotas of the three roles can
+    never be starved by the ranking of another role.
+
+    Everything is bound to the caller's user_id and account_id, so content of
+    another account or user can never appear in the result. The read is
+    read-only and never calls an external model: the semantic similarity is
+    either the caller's own deterministic seam or the deterministic keyword
+    similarity of the target text, and a case without one keeps that component
+    explicitly missing.
+
+    target_text is the goal of the current generation. It is the text the
+    deterministic keyword similarity compares every candidate with; a target
+    without readable words produces no similarity at all.
+
+    reference_time is the as-of moment of the read: it is the cutoff of the
+    candidate read and the reference of the freshness component. A case whose
+    own time basis is later than the reference time is a future observation and
+    is filtered out; the count stays visible in the evidence and limitations.
+
+    Returns a dict with:
+    - cases: the ranked cases, at most retrieval_limit of them.
+    - evidence: sample counts, maturity distribution, time range, the
+      component availability of the returned sample and the source of the
+      semantic similarity.
+    - limitations: what the sample cannot support (missing components,
+      insufficient sample, filtered future data).
+    - retrieval_version: the version label of this retrieval entry.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    retrieval_limit = _retrieval_check_limit(
+        'retrieval_limit', retrieval_limit, MAX_RETRIEVAL_LIMIT, minimum=1)
+    pool = _retrieve_case_pool(
+        db, user_id=user_id, account_id=account_id,
+        objective_mapping=objective_mapping,
+        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
+        reference_time=reference_time, semantic_similarity=semantic_similarity,
+        diversity_groups=diversity_groups, target_text=target_text)
+    result = _retrieval_result(pool, pool['cases'][:retrieval_limit])
+    return {
+        **result,
+        'retrieval_version': pool['retrieval_version'],
+        'ranking_version': pool['ranking_version'],
         'user_id': user_id,
         'account_id': account_id,
-        'reference_time': cutoff.isoformat(),
+        'reference_time': pool['reference_time'],
     }
 
 
@@ -2263,7 +2331,8 @@ def _role_case_payload(case, role: str, text_chars: int) -> dict:
 def select_case_roles(ranked_cases, *, role_policy: dict, max_chars: int,
                       positive_min: int = 2, positive_max: int = 3,
                       contrast_min: int = 1, contrast_max: int = 2,
-                      edit_pair_min: int = 1, edit_pair_max: int = 2) -> dict:
+                      edit_pair_min: int = 1, edit_pair_max: int = 2,
+                      total_limit: int | None = None) -> dict:
     """Classify the ranked account cases into the three model roles.
 
     Pure function: no database, no model, no clock. The input is the ranked
@@ -2297,6 +2366,15 @@ def select_case_roles(ranked_cases, *, role_policy: dict, max_chars: int,
     minimum. Phase one reaches the minimum count of every role, phase two
     fills the roles up to their maximum within the remaining budget.
 
+    total_limit is the maximum number of cases the three roles return
+    together. It is applied after the role classification, never before it:
+    a case that lost the ranking to the cases of another role still reaches
+    its own role. The limit only trims the cases above the role minimums; the
+    role that gives a case back is the one with the most cases above its
+    minimum, so no role can starve another one. When the sum of the role
+    minimums is larger than the limit, the minimums win and the conflict is
+    reported as a limitation instead of being hidden.
+
     Returns a dict with:
     - positive_cases / contrast_cases / edit_pairs: the allowlisted cases of
       every role.
@@ -2309,6 +2387,11 @@ def select_case_roles(ranked_cases, *, role_policy: dict, max_chars: int,
         raise ValueError('max_chars must be an integer')
     if max_chars <= 0 or max_chars > MAX_CASE_CONTEXT_CHARS:
         raise ValueError(f'max_chars must be between 1 and {MAX_CASE_CONTEXT_CHARS}')
+    if total_limit is not None:
+        if isinstance(total_limit, bool) or not isinstance(total_limit, int):
+            raise ValueError('total_limit must be an integer')
+        if total_limit < 1:
+            raise ValueError('total_limit must be at least 1')
     policy = _role_policy_values(role_policy)
 
     minima = {
@@ -2452,6 +2535,45 @@ def select_case_roles(ranked_cases, *, role_policy: dict, max_chars: int,
                 break
             _take(role, case)
 
+    # The total limit: it caps the number of returned cases across the three
+    # roles and is applied here, after the roles were classified and chosen.
+    total_limit_applied = False
+    total_limit_conflict = False
+    total_returned = sum(len(selected[role]) for role in CASE_ROLES)
+    if total_limit is not None:
+        while total_returned > total_limit:
+            # The role with the most cases above its minimum gives one back
+            # first; the tie is broken by the fixed role order, so the result
+            # stays deterministic.
+            donor = None
+            donor_extra = 0
+            for role in CASE_ROLES:
+                extra = len(selected[role]) - minima[role]
+                if extra > donor_extra:
+                    donor = role
+                    donor_extra = extra
+            if donor is None:
+                # Only the minimums are left: they win, and the conflict is
+                # reported instead of being silently ignored.
+                total_limit_conflict = True
+                break
+            # The last case of the role is its worst ranked one.
+            selected[donor].pop()
+            total_returned -= 1
+            total_limit_applied = True
+        if total_returned > total_limit:
+            limitations.append({
+                'code': 'total_limit_below_role_minimums',
+                'total_limit': total_limit,
+                'required': sum(minima[role] for role in CASE_ROLES),
+                'returned': total_returned,
+                'message': (f'返回总量上限 {total_limit} 小于三个角色最低数量之和 '
+                            f'{sum(minima[role] for role in CASE_ROLES)}，'
+                            '角色最低数量优先。')})
+        # The trimmed cases leave the budget: the character use is recounted.
+        chars_used = sum(_case_text_chars(case, role)
+                         for role in CASE_ROLES for case in selected[role])
+
     minimums_met = True
     for role in CASE_ROLES:
         if len(selected[role]) < minima[role]:
@@ -2495,6 +2617,10 @@ def select_case_roles(ranked_cases, *, role_policy: dict, max_chars: int,
         'chars_remaining': max_chars - chars_used,
         'minimums_met': minimums_met,
         'budget_excluded_count': len(budget_excluded),
+        'total_limit': total_limit,
+        'total_returned': total_returned,
+        'total_limit_applied': total_limit_applied,
+        'total_limit_conflict': total_limit_conflict,
     }
     return {
         'positive_cases': positive_cases,
@@ -2525,9 +2651,16 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
     The entry composes the two layers: the account scoped retrieval
     (retrieve_account_cases, read-only and bound to the caller's user and
     account) and the role selection with its character budget
-    (select_case_roles). The retrieval limit is the size of the candidate pool
-    the role selection works on; the retrieval already ranks the candidates, so
-    the cut happens before the roles are chosen.
+    (select_case_roles).
+
+    The retrieval limit is the total number of cases the three roles return
+    together, and it is applied AFTER the role classification: the candidate
+    pool that the roles are chosen from is not cut by it. A cut before the
+    classification would let the best ranked positive cases push the contrast
+    cases and the edit pairs out of the pool, so the role quotas would be
+    decided by the ranking instead of by the role policy. The role minimums
+    win when they do not fit into the limit; the conflict is reported as a
+    limitation instead of being hidden.
 
     The result carries the role cases, the evidence and the explicit
     limitations only. The user id, the account id, a token and any database
@@ -2539,23 +2672,28 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
     Returns a dict with:
     - positive_cases / contrast_cases / edit_pairs: the allowlisted cases of
       every role.
-    - evidence: the selection evidence plus the retrieval evidence.
+    - evidence: the selection evidence plus the retrieval evidence. The
+      retrieval evidence describes the whole candidate pool that was ranked
+      and offered to the role selection.
     - limitations: the retrieval limitations and the selection limitations.
     - selection_version / retrieval_version / ranking_version: the version
       labels of the three layers.
     """
-    retrieval = retrieve_account_cases(
+    retrieval_limit = _retrieval_check_limit(
+        'retrieval_limit', retrieval_limit, MAX_RETRIEVAL_LIMIT, minimum=1)
+    pool = _retrieve_case_pool(
         db, user_id=user_id, account_id=account_id,
         objective_mapping=objective_mapping,
         publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
-        retrieval_limit=retrieval_limit, reference_time=reference_time,
-        semantic_similarity=semantic_similarity, diversity_groups=diversity_groups,
-        target_text=target_text)
+        reference_time=reference_time, semantic_similarity=semantic_similarity,
+        diversity_groups=diversity_groups, target_text=target_text)
+    retrieval = _retrieval_result(pool, pool['cases'])
     selection = select_case_roles(
-        retrieval['cases'], role_policy=role_policy, max_chars=max_chars,
+        pool['cases'], role_policy=role_policy, max_chars=max_chars,
         positive_min=positive_min, positive_max=positive_max,
         contrast_min=contrast_min, contrast_max=contrast_max,
-        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max)
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        total_limit=retrieval_limit)
     evidence = dict(selection['evidence'])
     evidence['retrieval'] = retrieval['evidence']
     return {
@@ -2565,7 +2703,7 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
         'evidence': evidence,
         'limitations': list(retrieval['limitations']) + list(selection['limitations']),
         'selection_version': selection['selection_version'],
-        'retrieval_version': retrieval['retrieval_version'],
-        'ranking_version': retrieval['ranking_version'],
-        'reference_time': retrieval['reference_time'],
+        'retrieval_version': pool['retrieval_version'],
+        'ranking_version': pool['ranking_version'],
+        'reference_time': pool['reference_time'],
     }

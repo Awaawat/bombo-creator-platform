@@ -4946,3 +4946,298 @@ def test_case_retrieval_api_reports_the_missing_target_without_a_goal(monkeypatc
     assert retrieval_evidence['target_source'] == 'none'
     codes = {item['code'] for item in payload['limitations']}
     assert 'missing_similarity_target' in codes
+
+
+# --- P1-C: the role quotas against the global retrieval cut ------------------
+#
+# The retrieval limit used to cut the ranked candidate list before the roles
+# were classified, so the best ranked cases of one role decided which cases
+# the other roles got. The tests below fix the behaviour: the pool reaches the
+# role classification uncut, the role quotas decide, and the retrieval limit
+# caps the total number of returned cases.
+
+
+def _quota_publications(*, positive_count=6, contrast_count=2):
+    """The publications of a pool whose ranking puts every positive case above
+    every contrast case: the positives carry a high objective reward, the
+    contrast cases a low one but a high semantic similarity."""
+    publications = []
+    scores = []
+    similarity = {}
+    for index in range(positive_count):
+        publication_id = 100 + index
+        publications.append(_candidate_publication(
+            publication_id, title=f'正向发布{index}',
+            published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)))
+        scores.append(_candidate_score(500 + index, publication_id=publication_id,
+                                       normalized_score=0.9, confidence=0.9,
+                                       maturity_status='mature'))
+        similarity[f'publication:{publication_id}'] = 0.9
+    for index in range(contrast_count):
+        publication_id = 200 + index
+        publications.append(_candidate_publication(
+            publication_id, title=f'对照发布{index}',
+            published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)))
+        scores.append(_candidate_score(600 + index, publication_id=publication_id,
+                                       normalized_score=0.2, confidence=0.2,
+                                       maturity_status='mature'))
+        similarity[f'publication:{publication_id}'] = 0.8
+    return publications, scores, similarity
+
+
+def _quota_db(*, positive_count=6, contrast_count=2, edit_count=1):
+    """A candidate pool of one account that carries the three kinds of cases.
+
+    The user edit pair is linked to a publication without any objective score:
+    an edit pair is a user edit, not a publication result, so it must not turn
+    into a contrast case itself.
+    """
+    publications, scores, similarity = _quota_publications(
+        positive_count=positive_count, contrast_count=contrast_count)
+    sessions, sources, versions = [], [], []
+    for index in range(edit_count):
+        session_id = 5 + index
+        original_version_id = 40 + index * 2
+        user_version_id = 41 + index * 2
+        publication_id = 300 + index
+        publications.append(_candidate_publication(
+            publication_id, title=f'修改前发布{index}',
+            published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)))
+        sessions.append({'session_id': session_id, 'user_id': 11, 'account_id': 21})
+        sources.append(_candidate_source(publication_id, source_id=31 + index,
+                                         session_id=session_id,
+                                         version_id=user_version_id))
+        versions.append(_candidate_version(original_version_id, session_id=session_id,
+                                           source='agent_original',
+                                           title=f'Agent 原稿标题{index}',
+                                           body=f'Agent 原稿正文{index}'))
+        versions.append(_candidate_version(user_version_id, session_id=session_id,
+                                           source='user', title=f'用户定稿标题{index}',
+                                           body=f'用户定稿正文{index}',
+                                           parent_version_id=original_version_id))
+        similarity[f'user_edit:{session_id}:{user_version_id}'] = 0.7
+    db = _CaseCandidateDB(publications=publications, scores=scores,
+                           sessions=sessions, sources=sources, versions=versions)
+    return db, similarity
+
+
+def _quota_package(db, similarity, **overrides):
+    """The case package of one quota fixture."""
+    from src.services.creator_feedback_learning import retrieve_account_case_package
+    kwargs = dict(user_id=11, account_id=21,
+                  reference_time=_retrieval_reference_time(),
+                  semantic_similarity=similarity,
+                  role_policy=_role_policy(), max_chars=4000,
+                  retrieval_limit=10,
+                  positive_min=1, positive_max=3,
+                  contrast_min=1, contrast_max=2,
+                  edit_pair_min=1, edit_pair_max=2)
+    kwargs.update(overrides)
+    return retrieve_account_case_package(db, **kwargs)
+
+
+def test_case_package_keeps_the_contrast_cases_when_the_positive_cases_fill_the_pool():
+    """The positive cases may not starve the contrast role: the retrieval limit
+    caps the returned cases, it does not cut the pool before the roles are
+    classified."""
+    db, similarity = _quota_db(positive_count=8, contrast_count=2, edit_count=0)
+    result = _quota_package(db, similarity, retrieval_limit=5,
+                             edit_pair_min=0, edit_pair_max=0)
+    assert len(result['positive_cases']) == 3
+    assert [case['case_id'] for case in result['contrast_cases']] == [
+        'publication:200', 'publication:201']
+    assert result['evidence']['minimums_met'] is True
+
+
+def test_case_package_keeps_the_edit_pairs_when_the_contrast_cases_fill_the_pool():
+    """The contrast cases may not starve the edit pair role either."""
+    db, similarity = _quota_db(positive_count=0, contrast_count=4, edit_count=1)
+    result = _quota_package(db, similarity, retrieval_limit=2,
+                             positive_min=0, positive_max=0,
+                             contrast_min=1, contrast_max=1,
+                             edit_pair_min=1, edit_pair_max=1)
+    assert len(result['contrast_cases']) == 1
+    assert len(result['edit_pairs']) == 1
+    assert result['evidence']['minimums_met'] is True
+
+
+def test_case_package_reaches_every_role_minimum_when_the_pool_is_large_enough():
+    """With a large enough pool every role reaches its own minimum."""
+    db, similarity = _quota_db(positive_count=6, contrast_count=2, edit_count=1)
+    result = _quota_package(db, similarity, positive_min=2, positive_max=3,
+                             contrast_min=1, contrast_max=2,
+                             edit_pair_min=1, edit_pair_max=2)
+    assert result['evidence']['role_counts'] == {'positive': 3, 'contrast': 2,
+                                                 'edit_pair': 1}
+    assert result['evidence']['minimums_met'] is True
+    assert result['evidence']['total_returned'] == 6
+
+
+def test_case_package_reports_the_role_minimums_the_pool_cannot_reach():
+    """A pool that only offers positive cases cannot fill the other roles: the
+    gap is recorded with the required and the returned count instead of being
+    hidden by a truncation."""
+    db, similarity = _quota_db(positive_count=3, contrast_count=0, edit_count=0)
+    result = _quota_package(db, similarity, positive_min=1, contrast_min=1,
+                             edit_pair_min=1)
+    missing = {item['role']: item for item in result['limitations']
+               if item['code'] == 'minimum_not_met'}
+    assert set(missing) == {'contrast', 'edit_pair'}
+    assert missing['contrast']['required'] == 1 and missing['contrast']['returned'] == 0
+    assert missing['edit_pair']['required'] == 1 and missing['edit_pair']['returned'] == 0
+    assert result['evidence']['minimums_met'] is False
+    assert result['contrast_cases'] == []
+    assert result['edit_pairs'] == []
+
+
+def test_case_package_never_returns_more_cases_than_the_retrieval_limit():
+    """The retrieval limit is the total of the returned cases of the three
+    roles - and the role minimums survive it."""
+    db, similarity = _quota_db(positive_count=6, contrast_count=2, edit_count=1)
+    result = _quota_package(db, similarity, retrieval_limit=4,
+                             positive_min=1, positive_max=3,
+                             contrast_min=1, contrast_max=3,
+                             edit_pair_min=1, edit_pair_max=3)
+    counts = result['evidence']['role_counts']
+    assert sum(counts.values()) == 4
+    assert result['evidence']['total_limit'] == 4
+    assert result['evidence']['total_limit_applied'] is True
+    assert counts['positive'] >= 1 and counts['contrast'] >= 1
+    assert counts['edit_pair'] >= 1
+    assert result['evidence']['minimums_met'] is True
+
+
+def test_case_package_reports_a_limit_below_the_role_minimums():
+    """A limit that cannot hold the role minimums is reported, and the minimums
+    win: the shortfall is never hidden."""
+    db, similarity = _quota_db(positive_count=6, contrast_count=2, edit_count=1)
+    result = _quota_package(db, similarity, retrieval_limit=2,
+                             positive_min=1, positive_max=3,
+                             contrast_min=1, contrast_max=3,
+                             edit_pair_min=1, edit_pair_max=3)
+    conflict = [item for item in result['limitations']
+                if item['code'] == 'total_limit_below_role_minimums']
+    assert len(conflict) == 1
+    assert conflict[0]['total_limit'] == 2
+    assert conflict[0]['required'] == 3
+    assert conflict[0]['returned'] == 3
+    assert result['evidence']['total_limit_conflict'] is True
+    assert sum(result['evidence']['role_counts'].values()) == 3
+
+
+def test_case_package_does_not_cut_the_pool_before_the_role_classification():
+    """The whole candidate pool reaches the role classification, even when it
+    is larger than the retrieval limit."""
+    db, similarity = _quota_db(positive_count=8, contrast_count=2, edit_count=0)
+    result = _quota_package(db, similarity, retrieval_limit=5)
+    retrieval_evidence = result['evidence']['retrieval']
+    assert retrieval_evidence['returned_count'] == 10
+    assert retrieval_evidence['returned_count'] > 5
+    # The contrast cases of the lower ranks are still there.
+    assert len(result['contrast_cases']) == 2
+
+
+def test_case_package_result_is_independent_of_the_input_order():
+    """The order of the candidates never changes the package."""
+    db, similarity = _quota_db(positive_count=6, contrast_count=2, edit_count=1)
+    reversed_db = _CaseCandidateDB(
+        publications=list(reversed(db.publications)),
+        scores=list(reversed(db.scores)),
+        sessions=list(reversed(db.sessions)),
+        sources=list(reversed(db.sources)),
+        versions=list(reversed(db.versions)))
+    first = _quota_package(db, similarity)
+    second = _quota_package(reversed_db, similarity)
+    assert first == second
+
+
+def test_case_package_keeps_the_character_budget_a_hard_limit_with_the_role_quotas():
+    """The role quotas never break the character budget: a case that does not
+    fit is excluded as a whole and the shortfall stays visible."""
+    publications = [
+        _candidate_publication(100 + index, title=f'长正文发布{index}',
+                               published_at=datetime(2026, 1, 20, tzinfo=timezone.utc))
+        for index in range(3)]
+    sessions = [{'session_id': 5, 'user_id': 11, 'account_id': 21}]
+    sources = [_candidate_source(100 + index, source_id=31 + index,
+                                 session_id=5, version_id=40 + index)
+               for index in range(3)]
+    versions = [_candidate_version(40 + index, session_id=5, source='agent_original',
+                                   title=f'长正文发布{index}', body='A' * 200)
+                for index in range(3)]
+    scores = [_candidate_score(500 + index, publication_id=100 + index,
+                               normalized_score=0.9, confidence=0.9,
+                               maturity_status='mature')
+              for index in range(3)]
+    db = _CaseCandidateDB(publications=publications, scores=scores,
+                           sessions=sessions, sources=sources, versions=versions)
+    similarity = {f'publication:{100 + index}': 0.9 for index in range(3)}
+    result = _quota_package(db, similarity, max_chars=250,
+                             positive_min=2, positive_max=3,
+                             contrast_min=0, contrast_max=0,
+                             edit_pair_min=0, edit_pair_max=0)
+    assert result['evidence']['chars_used'] <= 250
+    assert result['evidence']['chars_budget'] == 250
+    returned = (result['positive_cases'] + result['contrast_cases']
+                + result['edit_pairs'])
+    assert sum(case['text_chars'] for case in returned) == result['evidence']['chars_used']
+    # The role that the budget could not fill reports the gap.
+    assert result['evidence']['minimums_met'] is False
+    missing = [item for item in result['limitations']
+               if item['code'] == 'minimum_not_met']
+    assert [item['role'] for item in missing] == ['positive']
+    assert missing[0]['required'] == 2 and missing[0]['returned'] == 1
+
+
+def _quota_api_db():
+    """An account whose cases reach the three roles through the API."""
+    publications = [
+        _candidate_publication(100 + index, title=f'快手菜正向发布{index}',
+                               published_at=datetime(2026, 1, 20, tzinfo=timezone.utc))
+        for index in range(6)]
+    publications += [
+        _candidate_publication(200 + index, title=f'快手菜对照发布{index}',
+                               published_at=datetime(2026, 1, 20, tzinfo=timezone.utc))
+        for index in range(2)]
+    scores = [
+        _candidate_score(500 + index, publication_id=100 + index,
+                         normalized_score=0.9, confidence=0.9,
+                         maturity_status='mature')
+        for index in range(6)]
+    scores += [
+        _candidate_score(600 + index, publication_id=200 + index,
+                         normalized_score=0.2, confidence=0.2,
+                         maturity_status='mature')
+        for index in range(2)]
+    sessions = [{'session_id': 5, 'user_id': 11, 'account_id': 21}]
+    sources = [_candidate_source(300, source_id=31, session_id=5, version_id=41)]
+    versions = [
+        _candidate_version(40, session_id=5, source='agent_original',
+                           title='Agent 原稿标题', body='Agent 原稿正文'),
+        _candidate_version(41, session_id=5, source='user',
+                           title='用户定稿快手菜标题', body='用户定稿快手菜正文',
+                           parent_version_id=40),
+    ]
+    return _CaseRetrievalAPIDB(publications=publications, scores=scores,
+                                sessions=sessions, sources=sources, versions=versions)
+
+
+def test_case_retrieval_api_reaches_the_contrast_cases_and_the_edit_pairs_together(monkeypatch):
+    """Through the API the three roles are reachable together: the retrieval
+    limit does not decide which role gets a case."""
+    db = _quota_api_db()
+    client = _case_retrieval_client(monkeypatch, db)
+    response = client.get(
+        '/api/creator/accounts/21/case-retrieval',
+        params=_case_retrieval_params(retrieval_limit=3,
+                                      positive_min=1, positive_max=1,
+                                      contrast_min=1, contrast_max=1,
+                                      edit_pair_min=1, edit_pair_max=1,
+                                      target_text='快手菜'))
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [case['case_id'] for case in payload['positive_cases']]
+    assert [case['case_id'] for case in payload['contrast_cases']]
+    assert [case['case_id'] for case in payload['edit_pairs']]
+    assert payload['evidence']['minimums_met'] is True
+    assert sum(payload['evidence']['role_counts'].values()) == 3

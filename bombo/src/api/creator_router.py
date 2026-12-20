@@ -862,6 +862,11 @@ def retrieve_cases_for_account(
     edit_pairs, evidence and limitations. It never carries the user id, the
     account id, a token, an API key or an internal error text.
 
+    retrieval_limit is the total number of cases the three roles return
+    together. It is applied after the role classification, so it can never
+    starve a role: the role minimums decide which cases are picked, and the
+    limit only caps how many of them are returned.
+
     target_text is the goal of the current generation. It is the text the
     deterministic keyword similarity compares the cases with; without it the
     goal of the account itself is used, and without a goal the similarity stays
