@@ -4281,3 +4281,298 @@ def test_future_edit_does_not_change_historical_case_package():
         db, user_id=11, account_id=21, reference_time=reference_time,
         role_policy=_role_policy(), max_chars=4000)
     assert after == before
+
+
+# --- P0-A: the score write API (POST /publications/{id}/feedback-scores) ---
+
+
+class _ScoreWriteDB:
+    """Fake session for the score write API.
+
+    It answers the router's ownership read, the window resolution read and the
+    service cohort read, and it records every upserted score row so a test can
+    assert what was actually persisted.
+    """
+
+    def __init__(self, *, publication=None, observations=None):
+        self.publication = dict(publication or {
+            'id': 7, 'user_id': 11, 'account_id': 21,
+            'published_at': datetime(2026, 1, 1, tzinfo=timezone.utc),
+        })
+        self.observations = list(observations if observations is not None else [
+            {'id': 1, 'publication_id': 7, 'user_id': 11, 'account_id': 21,
+             'occurred_at': datetime(2026, 1, 4, tzinfo=timezone.utc),
+             'recorded_at': datetime(2026, 1, 4, tzinfo=timezone.utc),
+             'maturity_status': 'preliminary',
+             'metrics': {'views': 100, 'likes': None},
+             'window_hours': 72, 'source': 'metric_snapshot'},
+        ])
+        self.score_rows = []
+        self.statements = []
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append((sql, dict(params)))
+        if 'FROM content_publications' in sql:
+            if 'pid' in params:
+                owned = (self.publication['id'] == params['pid']
+                         and self.publication['user_id'] == params['uid']
+                         and self.publication['account_id'] == params['aid'])
+                return _FakeResult([{'id': self.publication['id']}] if owned else [])
+            owned = (self.publication['id'] == params['id']
+                     and self.publication['user_id'] == params['uid'])
+            return _FakeResult([dict(self.publication)] if owned else [])
+        if 'FROM creator_feedback_observations' in sql:
+            rows = [row for row in self.observations
+                    if row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
+            if 'publication_id = :pid' in sql:
+                rows = [row for row in rows if row['publication_id'] == params['pid']]
+            if 'GROUP BY window_hours' in sql:
+                latest = {}
+                for row in rows:
+                    key = row['window_hours']
+                    if key not in latest or row['occurred_at'] > latest[key]['occurred_at']:
+                        latest[key] = row
+                return _FakeResult([{'window_hours': key, 'occurred_at': row['occurred_at']}
+                                    for key, row in latest.items()])
+            rows = [row for row in rows if row['window_hours'] == params['window']]
+            rows = [row for row in rows
+                    if row['recorded_at'] <= params['calculated']
+                    and row['occurred_at'] <= params['calculated']]
+            freshest = {}
+            for row in rows:
+                key = row['publication_id']
+                if key not in freshest or row['recorded_at'] > freshest[key]['recorded_at']:
+                    freshest[key] = row
+            return _FakeResult(list(freshest.values()))
+        if 'INSERT INTO creator_content_scores' in sql:
+            key = (params['uid'], params['pid'], params['metric'],
+                   params['window'], params['version'])
+            row = {
+                'id': len(self.score_rows) + 1,
+                'publication_id': params['pid'],
+                'user_id': params['uid'],
+                'account_id': params['aid'],
+                'metric_name': params['metric'],
+                'window_hours': params['window'],
+                'raw_value': params['raw'],
+                'denominator': params['denominator'],
+                'normalized_score': params['score'],
+                'baseline_value': params['baseline'],
+                'percentile': params['percentile'],
+                'confidence': params['confidence'],
+                'freshness_weight': params['freshness'],
+                'maturity_status': params['maturity'],
+                'comparison_cohort': params['cohort'],
+                'scoring_version': params['version'],
+                'calculated_at': params['calculated'],
+            }
+            self.score_rows = [old for old in self.score_rows if (
+                old['user_id'], old['publication_id'], old['metric_name'],
+                old['window_hours'], old['scoring_version']) != key]
+            self.score_rows.append(row)
+            return _FakeResult([row])
+        raise AssertionError(f'unexpected query: {sql}')
+
+
+def _score_write_db(**overrides):
+    fixtures = {}
+    fixtures.update(overrides)
+    return _ScoreWriteDB(**fixtures)
+
+
+def _score_write_client(monkeypatch, db, *, user_id=11):
+    """A TestClient of the creator router with the login and the session fixed."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router, current_user
+
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    app.dependency_overrides[current_user] = lambda: user_id
+    return TestClient(app)
+
+
+def test_score_write_api_persists_the_scores_of_an_owned_publication(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 200, response.text
+    scores = response.json()['scores']
+    assert {row['metric_name'] for row in scores} == set(METRIC_FIELDS)
+    views = next(row for row in scores if row['metric_name'] == 'views')
+    assert views['scoring_version'] == 'deterministic-1'
+    assert views['window_hours'] == 72
+    assert views['freshness_weight'] is not None
+    assert views['confidence'] is not None
+    # The scores are persisted, one row per metric.
+    assert len(db.score_rows) == len(METRIC_FIELDS)
+    assert {row['scoring_version'] for row in db.score_rows} == {'deterministic-1'}
+
+
+def test_score_write_api_requires_a_login(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router
+
+    db = _score_write_db()
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    client = TestClient(app)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72})
+
+    assert response.status_code == 401
+    assert '请先登录' in response.json()['detail']
+    assert db.score_rows == []
+
+
+def test_score_write_api_rejects_a_publication_of_another_user(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db, user_id=99)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 404
+    assert db.score_rows == []
+
+
+def test_score_write_api_rejects_an_account_of_another_user(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'account_id': 22})
+
+    assert response.status_code == 404
+    assert db.score_rows == []
+
+
+def test_score_write_api_rejects_invalid_parameters(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+    invalid_bodies = [
+        {'window_hours': 0},
+        {'window_hours': -1},
+        {'window_hours': 'many'},
+        {'window_hours': 24 * 365 + 1},
+        {'scoring_version': ''},
+        {'scoring_version': 'v' * 65},
+        {'account_id': 0},
+        {'account_id': -3},
+        {'calculated_at': '2026-01-01T00:00:00'},
+        {'calculated_at': '2099-01-01T00:00:00Z'},
+    ]
+
+    for body in invalid_bodies:
+        response = client.post('/api/creator/publications/7/feedback-scores', json=body)
+        assert response.status_code == 422, body
+    assert db.score_rows == []
+
+
+def test_score_write_api_is_idempotent_for_the_same_request(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+    body = {'window_hours': 72, 'scoring_version': 'deterministic-1'}
+
+    first = client.post('/api/creator/publications/7/feedback-scores', json=body)
+    second = client.post('/api/creator/publications/7/feedback-scores', json=body)
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert {row['metric_name'] for row in second.json()['scores']} == set(METRIC_FIELDS)
+    # The recompute replaces the same rows instead of adding new ones.
+    assert len(db.score_rows) == len(METRIC_FIELDS)
+
+
+def test_score_write_response_hides_the_owner_and_the_internals(monkeypatch):
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 200
+    body = response.text
+    assert 'user_id' not in body
+    assert 'account_id' not in body
+    assert 'SELECT' not in body and 'INSERT' not in body
+    assert 'Traceback' not in body
+    for row in response.json()['scores']:
+        assert set(row) <= {'metric_name', 'window_hours', 'raw_value', 'denominator',
+                            'normalized_score', 'baseline_value', 'percentile', 'confidence',
+                            'freshness_weight', 'maturity_status', 'comparison_cohort',
+                            'scoring_version', 'calculated_at'}
+
+
+def test_score_write_api_uses_the_window_that_holds_the_observation(monkeypatch):
+    """A requested window without its own observation falls back to the freshest
+    observation that is not older than the requested horizon."""
+    db = _score_write_db(observations=[
+        {'id': 1, 'publication_id': 7, 'user_id': 11, 'account_id': 21,
+         'occurred_at': datetime(2026, 1, 3, tzinfo=timezone.utc),
+         'recorded_at': datetime(2026, 1, 3, tzinfo=timezone.utc),
+         'maturity_status': 'preliminary',
+         'metrics': {'views': 200},
+         'window_hours': None, 'source': 'metric_snapshot'},
+    ])
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 200, response.text
+    views = next(row for row in response.json()['scores'] if row['metric_name'] == 'views')
+    assert views['raw_value'] == 200
+    assert views['window_hours'] is None
+    assert {row['window_hours'] for row in db.score_rows} == {None}
+
+
+def test_score_write_api_ignores_observations_older_than_the_requested_window(monkeypatch):
+    """An observation older than the requested horizon is not a score for that
+    window: the response stays empty instead of inventing a score."""
+    db = _score_write_db()
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 24, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 200, response.text
+    assert response.json()['scores'] == []
+    assert db.score_rows == []
+
+
+def test_score_write_api_hides_an_internal_error(monkeypatch):
+    """An internal failure returns a fixed message; the SQL and the stack stay out
+    of the response."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    db = _score_write_db()
+
+    original_execute = db.execute
+
+    def failing_insert(statement, params):
+        if 'INSERT INTO creator_content_scores' in str(statement):
+            raise SQLAlchemyError('INSERT INTO creator_content_scores failed at /srv/app/secret.py')
+        return original_execute(statement, params)
+
+    db.execute = failing_insert
+    client = _score_write_client(monkeypatch, db)
+
+    response = client.post('/api/creator/publications/7/feedback-scores',
+                            json={'window_hours': 72, 'scoring_version': 'deterministic-1'})
+
+    assert response.status_code == 500
+    detail = response.json()['detail']
+    assert detail == '评分落库失败，请稍后重试'
+    assert 'INSERT' not in response.text
+    assert 'secret.py' not in response.text
+    assert 'Traceback' not in response.text

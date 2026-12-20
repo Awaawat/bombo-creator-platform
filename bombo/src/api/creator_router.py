@@ -114,6 +114,13 @@ class PublicationSourceRequest(Input):
     correction_reason: Optional[str] = Field(None, min_length=1, max_length=500)
 
 
+class FeedbackScoreRequest(Input):
+    window_hours: Optional[int] = Field(None, ge=1, le=24 * 365)
+    scoring_version: str = Field('deterministic-1', min_length=1, max_length=64)
+    account_id: Optional[int] = Field(None, gt=0)
+    calculated_at: Optional[datetime] = None
+
+
 class FeedbackObservationRequest(Input):
     occurred_at: datetime
     window_hours: Optional[int] = Field(None, ge=1, le=24 * 365)
@@ -1083,6 +1090,91 @@ def list_feedback_scores(publication_id: int, metric_name: Optional[str] = None,
             ORDER BY metric_name, window_hours, calculated_at DESC, id DESC
         """), params).mappings().all()
     return {'scores': [dict(row) for row in rows]}
+
+
+# 只返回可审计的评分字段；归属用户与账号留在数据库里，不出现在响应里。
+SCORE_RESPONSE_FIELDS = ('metric_name', 'window_hours', 'raw_value', 'denominator',
+                          'normalized_score', 'baseline_value', 'percentile', 'confidence',
+                          'freshness_weight', 'maturity_status', 'comparison_cohort',
+                          'scoring_version', 'calculated_at')
+SCORE_NUMBER_FIELDS = ('raw_value', 'denominator', 'normalized_score', 'baseline_value',
+                        'percentile', 'confidence', 'freshness_weight')
+
+
+def _score_response_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn one score row into the public fields only."""
+    response = {field: row.get(field) for field in SCORE_RESPONSE_FIELDS}
+    for field in SCORE_NUMBER_FIELDS:
+        value = response[field]
+        response[field] = None if value is None else float(value)
+    return response
+
+
+def _resolve_score_window(db, *, publication, requested_window, calculated_at):
+    """Choose the observation window the scores are computed from.
+
+    The service scores one observation window at a time: the standard windows
+    1/24/72/168 hours and the non-standard bucket (``window_hours IS NULL``).
+    A requested standard window that holds no observation falls back to the
+    freshest observation that is not older than the requested horizon, so a
+    publication with real observations always produces score rows. The score
+    row keeps the window of the observation it was computed from, so it never
+    claims a window it has no observation for.
+    """
+    rows = db.execute(text("""
+        SELECT window_hours, MAX(occurred_at) AS occurred_at
+        FROM creator_feedback_observations
+        WHERE user_id=:uid AND account_id=:aid AND publication_id=:pid
+          AND source='metric_snapshot' AND occurred_at <= :calculated
+        GROUP BY window_hours
+    """), {'uid': publication['user_id'], 'aid': publication['account_id'],
+           'pid': publication['id'], 'calculated': calculated_at}).mappings().all()
+    if requested_window is None:
+        return None
+    observed = {row['window_hours']: row['occurred_at'] for row in rows}
+    if requested_window in observed:
+        return requested_window
+    published_at = publication['published_at']
+    if published_at is not None and published_at.tzinfo is None:
+        published_at = published_at.replace(tzinfo=timezone.utc)
+    ages = {}
+    for window, occurred_at in observed.items():
+        if occurred_at is None or published_at is None:
+            continue
+        ages[window] = (occurred_at - published_at).total_seconds() / 3600
+    eligible = [window for window, age in ages.items() if age <= requested_window]
+    if not eligible:
+        return requested_window
+    return max(eligible, key=lambda window: ages[window])
+
+
+@creator_router.post("/publications/{publication_id}/feedback-scores")
+def create_feedback_scores(publication_id: int, body: FeedbackScoreRequest,
+                            uid: int = Depends(current_user)):
+    """Materialise the deterministic scores of one publication.
+
+    The scoring itself stays in the service layer: the route only validates the
+    request, checks that the publication belongs to the caller and picks the
+    observation window the scores are computed from. Recomputing the same
+    window and scoring version replaces the same rows, so a repeated request
+    stays idempotent.
+    """
+    calculated_at = (utc_time(body.calculated_at, '评分时间')
+                     if body.calculated_at else datetime.now(timezone.utc))
+    with get_db_session() as db:
+        publication = publication_owned(db, publication_id, uid, body.account_id)
+        window = _resolve_score_window(db, publication=publication,
+                                       requested_window=body.window_hours,
+                                       calculated_at=calculated_at)
+        try:
+            rows = feedback_learning.calculate_publication_scores(
+                db, publication=publication, window_hours=window,
+                scoring_version=body.scoring_version, calculated_at=calculated_at)
+        except ValueError:
+            raise HTTPException(422, '评分参数与发布记录不匹配')
+        except SQLAlchemyError:
+            raise HTTPException(500, '评分落库失败，请稍后重试')
+    return {'scores': [_score_response_row(row) for row in rows]}
 
 
 @creator_router.post("/publications/{publication_id}/feedback-observations")
