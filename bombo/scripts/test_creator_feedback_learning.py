@@ -15,6 +15,10 @@ from src.services.creator_feedback_learning import (
     shrunk_rate,
 )
 
+# Sentinel for a fixture value that is explicitly absent (None) instead of the
+# fixture default.
+_UNSET = object()
+
 
 def test_recent_samples_have_higher_half_life_weight():
     now = datetime(2026, 1, 31, tzinfo=timezone.utc)
@@ -1791,7 +1795,7 @@ def _candidate_version(version_id=41, *, session_id=5, source='user', title='用
 def _candidate_score(score_id=51, *, publication_id=7, metric_name='views', raw_value=100.0,
                      normalized_score=0.8, percentile=0.8, confidence=0.5,
                      freshness_weight=0.9, maturity_status='preliminary', window_hours=72,
-                     user_id=11, account_id=21):
+                     user_id=11, account_id=21, calculated_at=_UNSET):
     return {
         'score_id': score_id,
         'publication_id': publication_id,
@@ -1806,7 +1810,8 @@ def _candidate_score(score_id=51, *, publication_id=7, metric_name='views', raw_
         'freshness_weight': freshness_weight,
         'maturity_status': maturity_status,
         'scoring_version': 'deterministic-test-1',
-        'calculated_at': datetime(2026, 1, 31, tzinfo=timezone.utc),
+        'calculated_at': (datetime(2026, 1, 31, tzinfo=timezone.utc)
+                          if calculated_at is _UNSET else calculated_at),
     }
 
 
@@ -1923,6 +1928,13 @@ class _CaseCandidateDB:
             if 'JOIN creator_draft_sessions ds' in sql:
                 rows = [row for row in rows
                         if self.session_owners.get(row['session_id']) == params['aid']]
+            if 'v.created_at <= :cutoff' in sql:
+                # A version that did not exist yet at the cutoff is not part of
+                # the historical read; a version without a timestamp cannot be
+                # proven to exist before the cutoff and is excluded with it.
+                rows = [row for row in rows
+                        if row.get('created_at') is not None
+                        and row['created_at'] <= params['cutoff']]
             return _FakeResult(rows)
         if 'FROM creator_image_sessions s' in sql:
             # Ownership lookup of the image sessions named by a publication source.
@@ -1936,6 +1948,13 @@ class _CaseCandidateDB:
                     if row['user_id'] == params['uid']
                     and row['account_id'] == params['aid']
                     and row['publication_id'] in params['pids']]
+            if 's.calculated_at <= :cutoff' in sql:
+                # A score calculated after the cutoff belongs to a later moment
+                # and must not enter the historical read; a score without a
+                # calculation time cannot bypass the limit either.
+                rows = [row for row in rows
+                        if row.get('calculated_at') is not None
+                        and row['calculated_at'] <= params['cutoff']]
             return _FakeResult(rows)
         raise AssertionError(f'unexpected candidate query: {sql}')
 
@@ -4046,3 +4065,219 @@ def test_regression_unmet_minimum_is_recorded_explicitly():
     assert by_role['edit_pair']['required'] == 1 and by_role['edit_pair']['returned'] == 0
     # The role that met its minimum carries no minimum_not_met record.
     assert result['evidence']['role_counts']['positive'] == 1
+
+
+# --- T10.5.FIX3 P0 as-of temporal consistency regressions --------------------
+#
+# The three P0 fixes of the review: the score read, the draft version read and
+# the edit case freshness all have to use the one reference moment of the
+# retrieval. A historical read must not see anything that did not exist yet at
+# that moment.
+
+
+def _asof_edit_session(*, version_created_at=None, session_updated_at=None):
+    """A draft session with one agent original and one user edit version."""
+    return {
+        'sessions': [{
+            'session_id': 5, 'user_id': 11, 'account_id': 21,
+            'updated_at': session_updated_at or datetime(2026, 1, 5, tzinfo=timezone.utc),
+        }],
+        'versions': [
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='原稿标题', body='原稿正文',
+                               created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            _candidate_version(41, session_id=5, source='user', parent_version_id=40,
+                               title='用户定稿标题', body='用户定稿正文',
+                               created_at=version_created_at
+                               or datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+    }
+
+
+def test_future_scores_excluded_from_as_of_retrieval():
+    """A score calculated after the cutoff belongs to a later moment: it must not
+    enter a historical read, and the read binds the one cutoff of the retrieval."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        scores=[
+            _candidate_score(51, publication_id=7,
+                             calculated_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_score(52, publication_id=7,
+                             calculated_at=datetime(2026, 3, 1, tzinfo=timezone.utc)),
+        ],
+    )
+    cutoff = _cutoff_at(2, 1)
+    case = list_account_case_candidates(db, user_id=11, account_id=21, cutoff=cutoff)[0]
+    assert [score['score_id'] for score in case['scores']] == [51]
+    score_sql = [sql for sql, _ in db.statements if 'FROM creator_content_scores s' in sql]
+    assert score_sql, 'the candidate read must query the content scores'
+    for sql in score_sql:
+        assert 's.calculated_at <= :cutoff' in sql
+        assert 's.user_id=:uid' in sql and 's.account_id=:aid' in sql
+    assert all(params['cutoff'] == cutoff
+               for _, params in db.statements if 'cutoff' in params)
+
+
+def test_historical_scores_remain_available():
+    """A score calculated before the cutoff still joins the historical read with
+    its real values; the as-of filter does not drop the past."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        scores=[_candidate_score(51, publication_id=7,
+                                 calculated_at=datetime(2026, 1, 20, tzinfo=timezone.utc))],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21,
+                                        cutoff=_cutoff_at(2, 1))[0]
+    assert [score['score_id'] for score in case['scores']] == [51]
+    assert case['scores'][0]['calculated_at'] == '2026-01-20T00:00:00+00:00'
+    assert case['scores'][0]['normalized_score'] == pytest.approx(0.8)
+    assert case['maturity_status'] == 'preliminary'
+
+
+def test_null_calculated_at_handling():
+    """A score without a calculation time cannot be proven to exist before the
+    cutoff: it does not enter the historical read and does not bypass the limit."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        scores=[_candidate_score(51, publication_id=7, calculated_at=None)],
+    )
+    case = list_account_case_candidates(db, user_id=11, account_id=21,
+                                        cutoff=_cutoff_at(2, 1))[0]
+    assert case['scores'] == []
+    assert case['maturity_status'] is None
+
+
+def test_future_score_does_not_change_historical_reward():
+    """A score that is added after the reference moment changes nothing in the
+    historical retrieval: neither the reward nor the case order moves."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(
+        publications=[_candidate_publication(7)],
+        scores=[_candidate_score(51, publication_id=7, normalized_score=0.8,
+                                 confidence=0.5, maturity_status='mature',
+                                 calculated_at=datetime(2026, 1, 20, tzinfo=timezone.utc))],
+    )
+    reference_time = _cutoff_at(2, 1)
+    before = retrieve_account_cases(db, user_id=11, account_id=21,
+                                    reference_time=reference_time)
+    assert before['cases'][0]['components']['objective_reward'] == pytest.approx(0.8)
+    # The same publication gets a much worse score computed after the reference
+    # moment; the historical read must not see it.
+    db.scores.append(_candidate_score(52, publication_id=7, normalized_score=0.0,
+                                      confidence=0.9, maturity_status='mature',
+                                      calculated_at=datetime(2026, 3, 1, tzinfo=timezone.utc)))
+    after = retrieve_account_cases(db, user_id=11, account_id=21,
+                                   reference_time=reference_time)
+    assert after['cases'] == before['cases']
+    assert after['cases'][0]['components']['objective_reward'] == pytest.approx(0.8)
+    assert after['cases'][0]['components']['confidence'] == pytest.approx(0.5)
+    assert after['evidence']['candidate_count'] == before['evidence']['candidate_count']
+
+
+def test_user_edit_case_uses_draft_version_created_at():
+    """The edit case carries the creation time of its own draft version; the time
+    is the real version time and never the session update time."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    db = _CaseCandidateDB(**_asof_edit_session())
+    edit = next(case for case in list_account_case_candidates(
+        db, user_id=11, account_id=21, cutoff=_cutoff_at(2, 1))
+        if case['case_type'] == 'user_edit')
+    assert edit['draft_version_created_at'] == '2026-01-10T00:00:00+00:00'
+    assert edit['source_ids']['draft_version_id'] == 41
+    assert edit['published_at'] is None
+
+
+def test_edit_case_freshness_without_publication():
+    """An edit without a linked publication has no published_at: its freshness
+    comes from the draft version time, so the component is a real number."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(**_asof_edit_session())
+    result = retrieve_account_cases(db, user_id=11, account_id=21,
+                                    reference_time=_cutoff_at(1, 31))
+    assert [case['case_id'] for case in result['cases']] == ['user_edit:5:41']
+    edit = result['cases'][0]
+    # The 120-day user-edit half life over the 21 days between the version time
+    # and the reference time.
+    assert edit['components']['freshness'] == pytest.approx(0.5 ** (21 / 120))
+    assert edit['freshness_basis'] == 'draft_version_created_at'
+
+
+def test_edit_case_freshness_is_independent_of_session_updated_at():
+    """A session that was updated recently does not make an older edit fresher:
+    the freshness follows the draft version time only."""
+    from src.services.creator_feedback_learning import retrieve_account_cases
+    db = _CaseCandidateDB(**_asof_edit_session(
+        session_updated_at=datetime(2026, 1, 30, tzinfo=timezone.utc)))
+    result = retrieve_account_cases(db, user_id=11, account_id=21,
+                                    reference_time=_cutoff_at(1, 31))
+    edit = result['cases'][0]
+    assert edit['components']['freshness'] == pytest.approx(0.5 ** (21 / 120))
+    # The session update time would have produced a much fresher value; it is
+    # not the basis of the freshness.
+    assert edit['components']['freshness'] < 0.5 ** (1 / 120)
+    assert edit['freshness_basis'] == 'draft_version_created_at'
+
+
+def test_future_draft_versions_excluded_from_historical_retrieval():
+    """A draft version that did not exist at the cutoff does not enter the
+    historical candidate set, not even as a second edit of the same session."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    fixture = _asof_edit_session()
+    fixture['versions'].append(
+        _candidate_version(42, session_id=5, source='user', parent_version_id=40,
+                           title='未来定稿标题', body='未来定稿正文',
+                           created_at=datetime(2026, 3, 1, tzinfo=timezone.utc)))
+    db = _CaseCandidateDB(**fixture)
+    cases = list_account_case_candidates(db, user_id=11, account_id=21,
+                                         cutoff=_cutoff_at(2, 1))
+    edit_ids = [case['source_ids']['draft_version_id'] for case in cases
+                if case['case_type'] == 'user_edit']
+    assert edit_ids == [41]
+    version_sql = [sql for sql, _ in db.statements if 'FROM creator_draft_versions v' in sql]
+    assert version_sql
+    for sql in version_sql:
+        assert 'v.created_at <= :cutoff' in sql
+
+
+def test_historical_draft_versions_remain_available():
+    """The versions that existed at the cutoff stay readable with their copy."""
+    from src.services.creator_feedback_learning import list_account_case_candidates
+    fixture = _asof_edit_session()
+    fixture['versions'].append(
+        _candidate_version(42, session_id=5, source='user', parent_version_id=40,
+                           title='未来定稿标题', body='未来定稿正文',
+                           created_at=datetime(2026, 3, 1, tzinfo=timezone.utc)))
+    db = _CaseCandidateDB(**fixture)
+    cases = list_account_case_candidates(db, user_id=11, account_id=21,
+                                         cutoff=_cutoff_at(2, 1))
+    edit = next(case for case in cases if case['case_type'] == 'user_edit')
+    assert edit['title'] == '用户定稿标题'
+    assert edit['body'] == '用户定稿正文'
+    assert edit['original_title'] == '原稿标题'
+    assert edit['original_body'] == '原稿正文'
+    assert edit['draft_version_created_at'] == '2026-01-10T00:00:00+00:00'
+
+
+def test_future_edit_does_not_change_historical_case_package():
+    """A later edit of the same session changes nothing in the historical case
+    package: the roles, the evidence and the limitations stay the same."""
+    from src.services.creator_feedback_learning import retrieve_account_case_package
+    fixture = _asof_edit_session()
+    db = _CaseCandidateDB(**fixture)
+    reference_time = _cutoff_at(2, 1)
+    before = retrieve_account_case_package(
+        db, user_id=11, account_id=21, reference_time=reference_time,
+        role_policy=_role_policy(), max_chars=4000)
+    assert [case['case_id'] for case in before['edit_pairs']] == ['user_edit:5:41']
+    # The user edits the same session again after the reference moment.
+    db.versions.append(
+        _candidate_version(42, session_id=5, source='user', parent_version_id=40,
+                           title='未来定稿标题', body='未来定稿正文',
+                           created_at=datetime(2026, 3, 1, tzinfo=timezone.utc)))
+    after = retrieve_account_case_package(
+        db, user_id=11, account_id=21, reference_time=reference_time,
+        role_policy=_role_policy(), max_chars=4000)
+    assert after == before

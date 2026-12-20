@@ -750,6 +750,11 @@ def list_account_case_candidates(db, *, user_id: int, account_id: int,
     The source table only guarantees user ownership of a draft/image session,
     not account ownership: a session or image session of another account of the
     same user is treated as missing, so neither its ID nor its copy is exposed.
+
+    Every time-sensitive read uses the same cutoff: the publication source, the
+    draft version and the content score are all read as of that moment, so a
+    historical read never sees a correction, a version or a score that did not
+    exist yet at the reference time.
     """
     if user_id is None or account_id is None:
         raise ValueError('user_id and account_id are required')
@@ -843,7 +848,7 @@ def list_account_case_candidates(db, *, user_id: int, account_id: int,
     version_session_ids = sorted(set(session_ids) | {
         row['draft_session_id'] for row in sources if row['draft_session_id'] is not None})
     versions = []
-    version_params: Dict[str, Any] = {'uid': user_id, 'aid': account_id}
+    version_params: Dict[str, Any] = {'uid': user_id, 'aid': account_id, 'cutoff': cutoff}
     version_filters = [
         _case_any_filter('v.id', 'vids', version_ids, version_params),
         _case_any_filter('v.session_id', 'sids', version_session_ids, version_params),
@@ -852,12 +857,18 @@ def list_account_case_candidates(db, *, user_id: int, account_id: int,
     if version_filters:
         # A draft version belongs to the account through its draft session, so
         # the session join binds the version to this user and this account.
+        # The version is also read as of the same cutoff: a version that did
+        # not exist yet at the reference moment must not enter a historical
+        # read, and a session stays readable through the versions it already
+        # had. A NULL created_at cannot be proven to exist before the cutoff
+        # and is excluded with it.
         versions = db.execute(text(f"""
             SELECT v.id AS version_id, v.user_id, v.session_id, v.source, v.title, v.body,
                    v.hashtags, v.parent_version_id, v.created_at
             FROM creator_draft_versions v
             JOIN creator_draft_sessions ds ON ds.id=v.session_id AND ds.user_id=v.user_id
             WHERE v.user_id=:uid AND ds.user_id=:uid AND ds.account_id=:aid
+              AND v.created_at <= :cutoff
               AND ({' OR '.join(version_filters)})
             ORDER BY v.session_id, v.id
         """), version_params).mappings().all()
@@ -872,8 +883,10 @@ def list_account_case_candidates(db, *, user_id: int, account_id: int,
             FROM creator_content_scores s
             WHERE s.user_id=:uid AND s.account_id=:aid
               AND s.publication_id = ANY(CAST(:pids AS BIGINT[]))
+              AND s.calculated_at <= :cutoff
             ORDER BY s.publication_id, s.metric_name, s.window_hours, s.calculated_at DESC, s.id DESC
-        """), {'uid': user_id, 'aid': account_id, 'pids': score_publication_ids}).mappings().all()
+        """), {'uid': user_id, 'aid': account_id, 'pids': score_publication_ids,
+               'cutoff': cutoff}).mappings().all()
 
     # Image sessions carry no account column, so ownership is validated through
     # the draft version and its draft session of the account; only session
@@ -1022,6 +1035,11 @@ def list_account_case_candidates(db, *, user_id: int, account_id: int,
                 'publication_title': linked_publication['publication_title'] if linked_publication else None,
                 'published_at': (_case_timestamp(linked_publication['published_at'])
                                  if linked_publication else None),
+                # The time of this edit version is the case's own time basis
+                # when it has no linked publication, so the freshness of an
+                # edit without a published result is a real number and not a
+                # missing one. A version without a timestamp keeps None.
+                'draft_version_created_at': _case_timestamp(version['created_at']),
                 'objective': linked_publication['objective'] if linked_publication else None,
                 'maturity_status': _weakest_maturity([row['maturity_status'] for row in publication_scores]),
                 'scores': _case_scores(publication_scores),
