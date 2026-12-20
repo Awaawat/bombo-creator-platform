@@ -1,6 +1,6 @@
 # BOMBO 未解决问题清单
 
-**最后更新**: 2026-12-21（P0-A 已修复，P0-B 实施中）
+**最后更新**: 2026-12-21（P0-A、P0-B 已修复，P1-C 实施中）
 **来源**: `bombo-friend/BOMBO-PROJECT-STATUS-FOR-GPT6.md`（Round 3 全项目调查）+ GPT-6 审查回复（Round 1）
 **在线版本**: https://github.com/Awaawat/bombo-creator-platform/tree/main/ai-review/findings
 
@@ -19,7 +19,7 @@
 | ID | 问题 | 状态 | 证据 / 位置 |
 |----|------|------|-------------|
 | **P0-A** | `creator_content_scores` 无生产写入路径 → 正向案例恒空、0.25 奖励权重恒缺席 | `FIXED` | 提交 `a8e69c3`；新增 `POST /api/creator/publications/{id}/feedback-scores`；verifier 由 405 失败转为全绿；pytest 180 → 190 |
-| **P0-B** | 公开 API 不传 `semantic_similarity` → 对照案例结构性不可达 | `IN-PROGRESS` | 路由 `creator_router.py:869` 调用 `retrieve_account_case_package` 时漏传 `semantic_similarity` / `diversity_groups`；全仓库除服务自身外零命中相似度实现。修复方案：候选组装阶段算确定性关键词/主题相似度（不引入 pgvector） |
+| **P0-B** | 公开 API 不传 `semantic_similarity` → 对照案例结构性不可达 | `FIXED` | 提交 `e47bbe3`；候选组装阶段算确定性关键词/主题相似度（仅标准库，无 pgvector）；目标来源两级：`target_text` 参数优先，否则读 `account_strategies.strategy` 账号目标设置；pytest 190 → 210；端到端 API 测试证明 `contrast_cases` 通过账号目标和显式目标均可达 |
 | **P0-3** | T10.6 策略包接入文案生成完全未开始 | `OPEN` | 微任务包 26 个子任务已完成 17 个；T10.6.1–T10.6.8 全未开始 |
 | **P0-4** | 全新环境建不出 creator 表 | `OPEN` | `migration_creator_*.sql` 未纳入 `init_db.sql`，`deploy.sh` 不执行迁移 |
 
@@ -29,7 +29,7 @@
 
 | ID | 问题 | 状态 | 备注 |
 |----|------|------|------|
-| **P1-C** | `retrieval_limit` 在角色分类前截断 → 角色资源竞争，edit_pair 被饿死 | `OPEN` | `retrieve_account_cases` 先全局截断再 `select_case_roles` |
+| **P1-C** | `retrieval_limit` 在角色分类前截断 → 角色资源竞争，edit_pair 被饿死 | `IN-PROGRESS` | `retrieve_account_cases` 先全局 Top-K 截断再 `select_case_roles`；正向案例占满 Top-K 时对照与修改对永远选不到。修复思路：把候选池大小与返回数量解耦，`retrieval_limit` 不再在角色分类前生效 |
 | **P1-D** | 多评分窗口 / 多 scoring_version 被重复计入奖励均值 | `OPEN` | `creator_feedback_learning.py` 评分聚合逻辑 |
 | **P1-1** | 令牌可预测，非 `secrets.token_urlsafe(32)` | `OPEN` | `SECRET_KEY` 缺失时未启动失败 |
 | **P1-2** | 会话在内存，多副本不一致，不可吊销 | `OPEN` | 建议迁 DB/Redis |
@@ -39,7 +39,7 @@
 | **P1-6** | CI 是 `echo` 不是真测试 | `OPEN` | 需跑 pytest + node verifier + 前端 jest + agent test |
 | **P1-7** | `deploy.sh` 不执行迁移 | `OPEN` | 需带版本表防重复 |
 | **P1-8** | 无数据库备份与恢复演练 | `OPEN` | |
-| **P1-9** | 角色配额切分（同 P1-C） | `OPEN` | |
+| **P1-9** | 角色配额切分（同 P1-C） | `IN-PROGRESS` | 见 P1-C |
 | **P1-10** | 奖励归约：每指标只取一条代表评分 | `OPEN` | 固定窗口与 scoring_version 规则 |
 | **P1-11** | `role_policy` 422 无示例 JSON；README 缺参数说明 | `OPEN` | 见 P0-B 契约层部分 |
 | **P1-12** | `creator_feedback_learning.py` 过长（2237 行）职责不清 | `OPEN` | 建议拆分评分/快照/检索 |
@@ -72,6 +72,7 @@
 | **P0-2 (旧)** | user_edit freshness 恒缺失 | `FIXED` | `77641a3` | `test_user_edit_case_uses_draft_version_created_at` 等 3 个新测试 |
 | **P0-3 (旧)** | 未来草稿版本进入历史检索 | `FIXED` | `77641a3` | `test_future_draft_versions_excluded_from_historical_retrieval` 等 3 个新测试 |
 | **P0-A (新)** | `creator_content_scores` 无生产写入路径 | `FIXED` | `a8e69c3` | `test_score_write_api_*` 等 10 个新测试；`node verify/creator.mjs` 全绿 |
+| **P0-B (新)** | 公开 API 无相似度来源，对照案例不可达 | `FIXED` | `e47bbe3` | `test_case_retrieval_api_reaches_contrast_cases_*` 等 20 个新测试；pytest 210 |
 | **Minor-2 (旧)** | `min`/`max` 未校验 | `FIXED` | — | API 与 Service 双层校验 |
 | — | SQL 注入、账号隔离、Agent 鉴权、凭据加密 | `FIXED`（审查通过） | — | 全仓库 SQL 参数绑定；查询绑定 user_id + account_id |
 
