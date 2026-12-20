@@ -5771,3 +5771,354 @@ def test_generation_context_migration_sql_is_idempotent_and_append_only():
     table_body = table_body.split(');', 1)[0]
     assert 'UPDATE' not in table_body.upper()
     assert 'DELETE FROM' not in table_body.upper()
+
+
+# --- T10.6.3 read-only strategy preview --------------------------------------
+
+
+def _preview_client(monkeypatch, db, *, user_id=11):
+    """A TestClient of the creator router for the strategy preview."""
+    return _case_retrieval_client(monkeypatch, db, user_id=user_id)
+
+
+def _preview_params(**overrides):
+    """The query of a valid preview call: one explicit reference time."""
+    params = {
+        'role_policy': json.dumps(_role_policy(), ensure_ascii=False),
+        'reference_time': _retrieval_reference_time().isoformat(),
+        'positive_min': 1, 'positive_max': 2,
+        'contrast_min': 0, 'contrast_max': 1,
+        'edit_pair_min': 1, 'edit_pair_max': 1,
+        'max_chars': 4000,
+    }
+    params.update(overrides)
+    return params
+
+
+def _preview_db(**overrides):
+    """One account with a snapshot, one strong publication and one edit pair."""
+    return _package_db(**overrides)
+
+
+def test_strategy_preview_api_returns_the_package_with_evidence_and_limitations(monkeypatch):
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {'strategy_package', 'evidence', 'limitations',
+                            'confirmation', 'schema_version'}
+    assert payload['schema_version'] == 'strategy-package-1'
+    package = payload['strategy_package']
+    assert set(package) == {
+        'objective', 'policy_snapshot_id', 'weights', 'market_regime',
+        'limitations', 'positive_cases', 'contrast_cases', 'edit_cases',
+        'experiment_hypothesis', 'hard_constraints', 'decision_at',
+        'observation_watermark', 'schema_version'}
+    # The package carries the cases of the account and the snapshot anchor.
+    assert package['policy_snapshot_id'] == 901
+    assert [case['case_id'] for case in package['positive_cases']] == ['publication:7']
+    assert [case['case_id'] for case in package['edit_cases']] == ['user_edit:5:42']
+    # The evidence describes the sample and the uncertainty of this very read.
+    assert payload['evidence']['candidate_count'] == 3
+    assert payload['evidence']['role_counts']['positive'] == 1
+    assert payload['evidence']['minimums_met'] is True
+    assert payload['evidence']['retrieval']['candidate_count'] == 3
+    assert payload['evidence']['retrieval']['component_availability'][
+        'objective_reward']['present'] >= 1
+    uncertainty = payload['evidence']['case_uncertainty']
+    assert [item['case_id'] for item in uncertainty] == ['publication:7', 'user_edit:5:42']
+    positive = uncertainty[0]
+    assert positive['role'] == 'positive'
+    assert positive['maturity_status'] == 'mature'
+    assert positive['components']['objective_reward'] == pytest.approx(0.9)
+    # A component nobody could measure stays missing, never a confident zero.
+    assert positive['components']['semantic_similarity'] is None
+    # The limitations are visible and the package carries the same ones.
+    assert isinstance(payload['limitations'], list)
+    assert payload['limitations'] == package['limitations']
+
+
+def test_strategy_preview_confirmation_is_never_confirmed(monkeypatch):
+    """The preview only states whether a confirmation is possible; it never
+    confirms anything by itself."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    confirmation = client.get('/api/creator/accounts/21/strategy-preview',
+                              params=_preview_params()).json()['confirmation']
+
+    assert confirmation['confirmed'] is False
+    assert confirmation['confirmable'] is True
+    assert confirmation['reason'] is None
+    assert confirmation['message']
+
+
+def test_strategy_preview_calls_no_model_and_no_node_agent(monkeypatch):
+    """The preview is a pure read: any outbound HTTP call would fail the
+    request, so a passing preview proves that no model was called."""
+    import httpx
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('the strategy preview must not call any service')
+
+    monkeypatch.setattr(httpx, 'AsyncClient', forbidden)
+    monkeypatch.setattr(httpx, 'Client', forbidden)
+    monkeypatch.setattr(httpx, 'request', forbidden)
+    monkeypatch.delenv('CREATOR_AGENT_URL', raising=False)
+    monkeypatch.delenv('CREATOR_SERVICE_SECRET', raising=False)
+
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 200
+    # The preview carries no generated copy either.
+    payload = response.json()
+    assert 'generated' not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_strategy_preview_never_writes_the_generation_context_table(monkeypatch):
+    """The preview reads only: the context table of T10.6.2 stays untouched
+    until the user confirms the strategy."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 200
+    statements = [sql for sql, _ in db.statements]
+    assert not [sql for sql in statements if 'creator_generation_contexts' in sql]
+    writes = [sql for sql in statements
+              if sql.strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE',
+                                                  'TRUNCATE'))]
+    assert writes == []
+    assert 'creator_generation_contexts' not in response.text
+
+
+def test_strategy_preview_rejects_an_account_of_another_user(monkeypatch):
+    """A foreign account is answered like a missing one: the preview never
+    reveals whether the account exists."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db, user_id=999)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code in (403, 404)
+    assert response.json()['detail'] == '账号不存在'
+
+
+def test_strategy_preview_requires_a_login(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router
+
+    db = _preview_db()
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    client = TestClient(app)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 401
+    assert '请先登录' in response.json()['detail']
+
+
+def test_strategy_preview_refuses_a_confirmation_parameter(monkeypatch):
+    """The preview accepts no confirmation parameter: a browser cannot
+    confirm a strategy through it."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    for name in ('confirmed', 'confirm', 'confirmation_token'):
+        response = client.get('/api/creator/accounts/21/strategy-preview',
+                              params=_preview_params(**{name: 'true'}))
+        assert response.status_code == 422, name
+        assert '不支持的参数' in response.json()['detail']
+
+
+def test_strategy_preview_reports_a_missing_policy_snapshot(monkeypatch):
+    """Without an active snapshot the package stays empty and the preview says
+    that it cannot be confirmed."""
+    db = _preview_db(snapshot=None)
+    client = _preview_client(monkeypatch, db)
+
+    payload = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params()).json()
+
+    package = payload['strategy_package']
+    assert package['policy_snapshot_id'] is None
+    assert package['weights'] is None
+    assert package['market_regime'] is None
+    codes = {item['code'] for item in payload['limitations']}
+    assert 'no_active_policy_snapshot' in codes
+    assert payload['confirmation']['confirmed'] is False
+    assert payload['confirmation']['confirmable'] is False
+    assert payload['confirmation']['reason'] == 'no_active_policy_snapshot'
+
+
+def test_strategy_preview_returns_empty_cases_with_a_limitation(monkeypatch):
+    """An account without history is an empty preview, not an error."""
+    db = _preview_db(publications=[], sessions=[], sources=[], versions=[], scores=[])
+    client = _preview_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['strategy_package']['positive_cases'] == []
+    assert payload['strategy_package']['contrast_cases'] == []
+    assert payload['strategy_package']['edit_cases'] == []
+    codes = {item['code'] for item in payload['limitations']}
+    assert 'no_cases_available' in codes
+    assert 'no_positive_cases' in codes
+    assert payload['evidence']['candidate_count'] == 0
+    # The thin sample is visible in the evidence, not hidden.
+    assert payload['evidence']['retrieval']['eligible_count'] == 0
+
+
+def test_strategy_preview_derives_both_timestamps_from_one_reference_time(monkeypatch):
+    """The decision moment and the observation watermark are one read of the
+    reference time; they never drift apart."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    package = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params()).json()['strategy_package']
+
+    expected = _retrieval_reference_time().isoformat()
+    assert package['decision_at'] == expected
+    assert package['observation_watermark'] == expected
+    assert package['decision_at'] == package['observation_watermark']
+
+
+def test_strategy_preview_response_never_carries_a_token_or_a_secret(monkeypatch):
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    response = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params())
+
+    assert response.status_code == 200
+    for secret in ('user_id', 'account_id', 'Bearer', 'api_key', 'secret',
+                   'password', 'SELECT', 'Traceback', 'CREATOR_SERVICE_SECRET'):
+        assert secret not in response.text, secret
+
+
+def test_strategy_preview_is_deterministic_for_one_reference_time(monkeypatch):
+    """The same request with the same reference time returns the same preview."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    first = client.get('/api/creator/accounts/21/strategy-preview',
+                       params=_preview_params())
+    second = client.get('/api/creator/accounts/21/strategy-preview',
+                        params=_preview_params())
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json() == second.json()
+
+
+def test_strategy_preview_checks_the_draft_session_ownership(monkeypatch):
+    """A draft session of another user or another account is refused like a
+    session that does not exist."""
+    db = _preview_db(sessions=[
+        {'session_id': 5, 'user_id': 11, 'account_id': 21},
+        {'session_id': 6, 'user_id': 11, 'account_id': 99},
+        {'session_id': 7, 'user_id': 999, 'account_id': 21},
+    ])
+    client = _preview_client(monkeypatch, db)
+
+    owned = client.get('/api/creator/accounts/21/strategy-preview',
+                       params=_preview_params(draft_session_id=5))
+    assert owned.status_code == 200
+
+    for session_id in (6, 7, 404):
+        response = client.get('/api/creator/accounts/21/strategy-preview',
+                              params=_preview_params(draft_session_id=session_id))
+        assert response.status_code == 404, session_id
+        assert response.json()['detail'] == '文案会话不存在'
+
+
+def test_strategy_preview_service_is_read_only():
+    """The service build of the preview issues only reads."""
+    from src.services.creator_feedback_learning import build_strategy_preview
+    db = _preview_db()
+    preview = build_strategy_preview(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    statements = [sql for sql, _ in db.statements]
+    writes = [sql for sql in statements
+              if sql.strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE',
+                                                  'TRUNCATE', 'CREATE', 'ALTER', 'DROP'))]
+    assert writes == []
+    assert not [sql for sql in statements if 'creator_generation_contexts' in sql]
+    assert preview['confirmation']['confirmed'] is False
+    assert preview['strategy_package']['decision_at'] == \
+        preview['strategy_package']['observation_watermark']
+
+
+def test_strategy_preview_reads_only_the_account_of_the_caller(monkeypatch):
+    """Every read of the preview is bound to the caller's user and account."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    client.get('/api/creator/accounts/21/strategy-preview',
+               params=_preview_params(draft_session_id=5))
+
+    account_reads = [(sql, params) for sql, params in db.statements
+                     if 'FROM creator_accounts' in sql]
+    assert account_reads
+    for sql, params in account_reads:
+        assert 'user_id=:uid' in sql
+        assert params['uid'] == 11
+    for sql, params in db.statements:
+        if 'uid' in params:
+            assert params['uid'] == 11
+        if 'aid' in params:
+            assert params['aid'] == 21
+
+
+def test_strategy_preview_rejects_an_impossible_reference_time(monkeypatch):
+    """The reference moment is read once and must be a real moment: a naive
+    or a future time is refused instead of being silently corrected."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    naive = client.get('/api/creator/accounts/21/strategy-preview',
+                       params=_preview_params(reference_time='2026-01-31T00:00:00'))
+    future = client.get('/api/creator/accounts/21/strategy-preview',
+                        params=_preview_params(
+                            reference_time='2099-01-01T00:00:00+00:00'))
+
+    assert naive.status_code == 422
+    assert '时区' in naive.json()['detail']
+    assert future.status_code == 422
+    assert '未来' in future.json()['detail']
+
+
+def test_strategy_preview_drops_a_sensitive_objective_instead_of_forwarding_it(monkeypatch):
+    """The credential screen of T10.6.1 is reused: a user written text that
+    carries a credential shape is dropped to None and reported."""
+    db = _preview_db()
+    client = _preview_client(monkeypatch, db)
+
+    payload = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params(
+                              objective='调用 Bearer sk_live_abcdefghijklmnop')).json()
+
+    assert payload['strategy_package']['objective'] is None
+    codes = {item['code'] for item in payload['limitations']}
+    assert 'sensitive_text_dropped' in codes
+    assert 'sk_live_abcdefghijklmnop' not in json.dumps(payload, ensure_ascii=False)

@@ -2833,12 +2833,13 @@ def _strategy_package_case(case: dict, role: str) -> dict:
     return reference
 
 
-def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
+def _strategy_package_read(db, *, user_id: int, account_id: int, reference_time,
                            role_policy: dict,
                            positive_min: int = 1, positive_max: int = 3,
                            contrast_min: int = 1, contrast_max: int = 2,
                            edit_pair_min: int = 1, edit_pair_max: int = 2,
                            max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                           retrieval_limit: int = MAX_RETRIEVAL_LIMIT,
                            semantic_similarity=None,
                            target_text: str | None = None,
                            objective: str | None = None,
@@ -2847,23 +2848,17 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
                            objective_mapping=None,
                            publication_limit: int = 20,
                            edit_pair_limit: int = 10) -> dict:
-    """Build the read-only strategy package of one generation decision.
+    """The one read behind the strategy package and its evidence.
 
-    The package is the fixed field set of STRATEGY_PACKAGE_FIELDS: the
-    objective, the ID of the active policy snapshot without its full content,
-    the snapshot weights, the market regime, the role cases referenced by ID
-    and bounded text only, the experiment hypothesis, the hard constraints,
-    the decision moment and the observation watermark derived from the very
-    same reference_time, and the schema version label.
+    The read is split from the public package builder so that a caller that
+    needs the evidence of the very same read (the strategy preview of
+    T10.6.3) does not have to read the account a second time: one read, one
+    decision moment, one set of numbers.
 
-    The build is read-only and deterministic: it reads the active policy
-    snapshot and the role case package and composes the fields; it writes
-    nothing. Missing values keep None or an empty list and are explained in
-    the limitations instead of being filled with a current time or a zero.
-
-    Only the fixed fields of the schema exist in the result; the caller can
-    never add an arbitrary key, and a consumer must fail on a payload that
-    carries a key outside STRATEGY_PACKAGE_FIELDS.
+    Returns a dict with:
+    - package: the fixed field set of STRATEGY_PACKAGE_FIELDS.
+    - evidence: the retrieval and selection evidence of this read plus the
+      per-case uncertainty of the selected cases.
     """
     if user_id is None or account_id is None:
         raise ValueError('user_id and account_id are required')
@@ -2900,7 +2895,7 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
 
     # The role case package: the same read-only retrieval and selection as
     # the authenticated entry; here it only feeds the case references.
-    package = retrieve_account_case_package(
+    case_package = retrieve_account_case_package(
         db, user_id=user_id, account_id=account_id,
         reference_time=cutoff,
         semantic_similarity=semantic_similarity,
@@ -2908,16 +2903,17 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
         objective_mapping=objective_mapping,
         publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
         role_policy=role_policy, max_chars=max_chars,
+        retrieval_limit=retrieval_limit,
         positive_min=positive_min, positive_max=positive_max,
         contrast_min=contrast_min, contrast_max=contrast_max,
         edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max)
 
     positive_cases = [_strategy_package_case(case, 'positive')
-                      for case in package['positive_cases']]
+                      for case in case_package['positive_cases']]
     contrast_cases = [_strategy_package_case(case, 'contrast')
-                      for case in package['contrast_cases']]
+                      for case in case_package['contrast_cases']]
     edit_cases = [_strategy_package_case(case, 'edit')
-                  for case in package['edit_pairs']]
+                  for case in case_package['edit_pairs']]
     if not positive_cases:
         limitations.append({
             'code': 'no_positive_cases',
@@ -2960,11 +2956,16 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
 
     # The limitations of the case package (missing components, insufficient
     # samples, filtered future data) belong to the package limitations too.
-    for limitation in package['limitations']:
+    for limitation in case_package['limitations']:
         limitations.append(dict(limitation))
 
+    # The evidence of this very read: the retrieval and the selection counts,
+    # the sample state and the per-case uncertainty of the chosen cases.
+    evidence = dict(case_package['evidence'])
+    evidence['case_uncertainty'] = _strategy_package_uncertainty(case_package)
+
     # The output whitelist: only the fixed schema fields exist in the result.
-    return {
+    package = {
         'objective': safe_objective,
         'policy_snapshot_id': policy_snapshot_id,
         'weights': weights,
@@ -2979,6 +2980,76 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
         'observation_watermark': observation_watermark,
         'schema_version': STRATEGY_PACKAGE_SCHEMA_VERSION,
     }
+    return {'package': package, 'evidence': evidence}
+
+
+def _strategy_package_uncertainty(case_package: dict) -> list[dict]:
+    """The per-case uncertainty of the selected cases.
+
+    Every number is the one the ranking itself used. A component nobody could
+    measure stays None, so a thin or an unmeasured case is visible as
+    unmeasured and never as a confident zero. The list keeps the case ID, the
+    role, the maturity and the provenance, so the reader can tell a measured
+    case from an inherited one.
+    """
+    uncertainty: list[dict] = []
+    for role, cases in (('positive', case_package['positive_cases']),
+                        ('contrast', case_package['contrast_cases']),
+                        ('edit', case_package['edit_pairs'])):
+        for case in cases:
+            uncertainty.append({
+                'case_id': case.get('case_id'),
+                'role': role,
+                'case_score': case.get('case_score'),
+                'maturity_status': case.get('maturity_status'),
+                'components': _role_components(case),
+            })
+    return uncertainty
+
+
+def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
+                           role_policy: dict,
+                           positive_min: int = 1, positive_max: int = 3,
+                           contrast_min: int = 1, contrast_max: int = 2,
+                           edit_pair_min: int = 1, edit_pair_max: int = 2,
+                           max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                           semantic_similarity=None,
+                           target_text: str | None = None,
+                           objective: str | None = None,
+                           experiment_hypothesis: str | None = None,
+                           hard_constraints: list | None = None,
+                           objective_mapping=None,
+                           publication_limit: int = 20,
+                           edit_pair_limit: int = 10) -> dict:
+    """Build the read-only strategy package of one generation decision.
+
+    The package is the fixed field set of STRATEGY_PACKAGE_FIELDS: the
+    objective, the ID of the active policy snapshot without its full content,
+    the snapshot weights, the market regime, the role cases referenced by ID
+    and bounded text only, the experiment hypothesis, the hard constraints,
+    the decision moment and the observation watermark derived from the very
+    same reference_time, and the schema version label.
+
+    The build is read-only and deterministic: it reads the active policy
+    snapshot and the role case package and composes the fields; it writes
+    nothing. Missing values keep None or an empty list and are explained in
+    the limitations instead of being filled with a current time or a zero.
+
+    Only the fixed fields of the schema exist in the result; the caller can
+    never add an arbitrary key, and a consumer must fail on a payload that
+    carries a key outside STRATEGY_PACKAGE_FIELDS.
+    """
+    return _strategy_package_read(
+        db, user_id=user_id, account_id=account_id, reference_time=reference_time,
+        role_policy=role_policy,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, semantic_similarity=semantic_similarity,
+        target_text=target_text, objective=objective,
+        experiment_hypothesis=experiment_hypothesis,
+        hard_constraints=hard_constraints, objective_mapping=objective_mapping,
+        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit)['package']
 
 
 # T10.6.2 append-only generation context persistence
@@ -3183,3 +3254,121 @@ def list_generation_contexts(db, *, user_id: int, account_id: int,
         {limit_clause}
     """), parameters).mappings().all()
     return [dict(row) for row in rows]
+
+
+# T10.6.3 read-only strategy preview
+
+# The confirmation state of a preview. The preview is never a confirmation:
+# the confirmed flag stays False and the state machine that records a
+# confirmed strategy is a later step (T10.6.4).
+STRATEGY_PREVIEW_CONFIRMED = False
+
+
+def draft_session_owned(db, *, user_id: int, account_id: int,
+                         draft_session_id: int) -> bool:
+    """True when the draft session belongs to the caller's user and account.
+
+    The read is bound to the user and the account, so a session of another
+    account of the same user is not owned either. A session that does not
+    exist and a session of another user are the same answer: False.
+    """
+    if user_id is None or account_id is None or draft_session_id is None:
+        return False
+    if isinstance(draft_session_id, bool) or not isinstance(draft_session_id, int):
+        return False
+    row = db.execute(text("""
+        SELECT s.id AS session_id
+        FROM creator_draft_sessions s
+        WHERE s.user_id=:uid AND s.account_id=:aid
+          AND s.id = ANY(CAST(:sids AS BIGINT[]))
+        LIMIT 1
+    """), {'uid': user_id, 'aid': account_id,
+          'sids': [int(draft_session_id)]}).mappings().first()
+    return row is not None
+
+
+def _strategy_preview_confirmation(package: dict) -> dict:
+    """The confirmation state of a preview: never confirmed, only confirmable.
+
+    A preview can be confirmed when it carries the prerequisite of a
+    reproducible generation: an active policy snapshot, so the confirmed
+    strategy can be anchored to a stored and replayable policy version. A
+    preview without that anchor is not confirmable and states why.
+
+    The missing history is not a blocker: an account without cases gets the
+    empty case lists and the explicit limitations of the read, and the user
+    can still confirm a strategy that has no case evidence yet.
+    """
+    if package.get('policy_snapshot_id') is None:
+        return {
+            'confirmed': STRATEGY_PREVIEW_CONFIRMED,
+            'confirmable': False,
+            'reason': 'no_active_policy_snapshot',
+            'message': '账号没有激活的策略快照，策略包缺少可回放的策略锚点，暂不可确认。',
+        }
+    return {
+        'confirmed': STRATEGY_PREVIEW_CONFIRMED,
+        'confirmable': True,
+        'reason': None,
+        'message': '策略包已具备确认前提；确认前不会调用模型，也不会保存生成结果。',
+    }
+
+
+def build_strategy_preview(db, *, user_id: int, account_id: int, reference_time,
+                           role_policy: dict,
+                           positive_min: int = 1, positive_max: int = 3,
+                           contrast_min: int = 1, contrast_max: int = 2,
+                           edit_pair_min: int = 1, edit_pair_max: int = 2,
+                           max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                           retrieval_limit: int = MAX_RETRIEVAL_LIMIT,
+                           semantic_similarity=None,
+                           target_text: str | None = None,
+                           objective: str | None = None,
+                           experiment_hypothesis: str | None = None,
+                           hard_constraints: list | None = None,
+                           objective_mapping=None,
+                           publication_limit: int = 20,
+                           edit_pair_limit: int = 10) -> dict:
+    """Build the preview of one strategy decision: package, evidence, limits.
+
+    The preview is the read-only view the user confirms before a generation
+    starts. It carries four parts:
+    - strategy_package: the fixed 13 field package of T10.6.1.
+    - evidence: the retrieval and selection evidence of this very read plus
+      the per-case uncertainty of the chosen cases.
+    - limitations: every explicit reason why this package cannot support a
+      confident conclusion (missing snapshot, thin sample, missing
+      component, filtered data, dropped sensitive text).
+    - confirmation: the confirmation state. It is never confirmed here; it
+      only states whether the package has the prerequisite of a confirmation.
+
+    The preview calls no model, it calls no Node agent and it writes nothing:
+    it never stores a generation result and it never appends a generation
+    context. The decision moment and the observation watermark of the package
+    come from one reference_time cutoff, so they can never diverge.
+
+    Missing values keep None or an empty list and are explained in the
+    limitations: a None is never turned into a zero and a missing time is
+    never filled with the current time.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    read = _strategy_package_read(
+        db, user_id=user_id, account_id=account_id, reference_time=reference_time,
+        role_policy=role_policy,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, retrieval_limit=retrieval_limit,
+        semantic_similarity=semantic_similarity, target_text=target_text,
+        objective=objective, experiment_hypothesis=experiment_hypothesis,
+        hard_constraints=hard_constraints, objective_mapping=objective_mapping,
+        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit)
+    package = read['package']
+    return {
+        'strategy_package': package,
+        'evidence': read['evidence'],
+        'limitations': list(package['limitations']),
+        'confirmation': _strategy_preview_confirmation(package),
+        'schema_version': STRATEGY_PACKAGE_SCHEMA_VERSION,
+    }

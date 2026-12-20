@@ -9,7 +9,7 @@ import os
 import httpx
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
@@ -915,6 +915,139 @@ def retrieve_cases_for_account(
             # inside the server.
             raise HTTPException(500, "案例检索失败，请稍后重试") from None
     return package
+
+
+# The query parameters of the strategy preview. The list is the allowlist of
+# the endpoint: a parameter outside it is refused, so a browser can never
+# confirm a strategy through the preview (the confirmation is a separate
+# step, T10.6.4).
+_STRATEGY_PREVIEW_QUERY_PARAMS = (
+    'reference_time', 'objective_mapping', 'role_policy', 'max_chars',
+    'publication_limit', 'edit_pair_limit', 'retrieval_limit',
+    'positive_min', 'positive_max', 'contrast_min', 'contrast_max',
+    'edit_pair_min', 'edit_pair_max', 'target_text', 'draft_session_id',
+    'objective', 'experiment_hypothesis', 'hard_constraints',
+)
+
+
+def _case_hard_constraints(raw: Optional[str]) -> Optional[list]:
+    """The hard constraints of the caller: a JSON list of strings."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "hard_constraints 需要是 JSON 数组字符串") from None
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise HTTPException(422, "hard_constraints 需要是 JSON 数组字符串") from None
+    return value
+
+
+@creator_router.get("/accounts/{account_id}/strategy-preview")
+def preview_account_strategy(
+    account_id: int,
+    request: Request,
+    uid: int = Depends(current_user),
+    reference_time: Optional[datetime] = None,
+    objective_mapping: Optional[str] = None,
+    role_policy: Optional[str] = None,
+    max_chars: int = Query(4000, ge=1, le=feedback_learning.MAX_CASE_CONTEXT_CHARS),
+    publication_limit: int = Query(20, ge=1, le=feedback_learning.MAX_PUBLICATION_LIMIT),
+    edit_pair_limit: int = Query(10, ge=1, le=feedback_learning.MAX_EDIT_PAIR_LIMIT),
+    retrieval_limit: int = Query(10, ge=1, le=feedback_learning.MAX_RETRIEVAL_LIMIT),
+    positive_min: int = Query(1, ge=1, le=5),
+    positive_max: int = Query(3, ge=1, le=5),
+    contrast_min: int = Query(1, ge=0, le=5),
+    contrast_max: int = Query(2, ge=0, le=5),
+    edit_pair_min: int = Query(1, ge=0, le=5),
+    edit_pair_max: int = Query(2, ge=0, le=5),
+    target_text: Optional[str] = Query(None, max_length=2000),
+    draft_session_id: Optional[int] = Query(None, gt=0),
+    objective: Optional[str] = Query(None, max_length=500),
+    experiment_hypothesis: Optional[str] = Query(None, max_length=1000),
+    hard_constraints: Optional[str] = Query(None, max_length=2000),
+):
+    """Preview the strategy of one account before anything is generated.
+
+    The preview is a pure read: it returns the strategy package, the evidence
+    of the read, the explicit limitations and the confirmation state. It calls
+    no model, it calls no Node agent, it writes nothing and it stores no
+    generation result: the confirmation of the strategy and the generation
+    itself are later, separate steps.
+
+    The account must belong to the caller; an account of another user is
+    answered like an account that does not exist, so the preview never
+    reveals whether it exists. A draft_session_id must belong to the same
+    user and the same account.
+
+    reference_time is the moment of the read: the decision moment and the
+    observation watermark of the package are both derived from it, so a
+    historical preview is one consistent read.
+
+    The endpoint accepts no confirmation parameter: a parameter outside the
+    allowlist is refused instead of being read.
+    """
+    unknown = sorted(set(request.query_params.keys())
+                     - set(_STRATEGY_PREVIEW_QUERY_PARAMS))
+    if unknown:
+        # The preview is not a confirmation: an unknown parameter (a
+        # confirmation flag, a confirmation token) never reaches the service.
+        raise HTTPException(422, f"不支持的参数：{unknown[0]}")
+    mapping = _case_objective_mapping(objective_mapping)
+    policy = _case_role_policy(role_policy)
+    constraints = _case_hard_constraints(hard_constraints)
+    if positive_min > positive_max:
+        raise HTTPException(422, "角色数量区间无效：正向案例最低数量不能高于最高数量")
+    if contrast_min > contrast_max:
+        raise HTTPException(422, "角色数量区间无效：对照案例最低数量不能高于最高数量")
+    if edit_pair_min > edit_pair_max:
+        raise HTTPException(422, "角色数量区间无效：修改对最低数量不能高于最高数量")
+
+    with get_db_session() as db:
+        account_owned(db, account_id, uid)
+        if draft_session_id is not None and not feedback_learning.draft_session_owned(
+                db, user_id=uid, account_id=account_id,
+                draft_session_id=draft_session_id):
+            raise HTTPException(404, "文案会话不存在")
+        # The reference moment is read once: the decision moment and the
+        # observation watermark of the package both derive from it.
+        cutoff = utc_time(reference_time, "参考时刻") if reference_time is not None else None
+        try:
+            target = (target_text or '').strip() or None
+            target_source = 'explicit_target'
+            if target is None:
+                target = feedback_learning.account_goal_target_text(
+                    db, user_id=uid, account_id=account_id)
+                target_source = 'account_goal' if target else 'none'
+            preview = feedback_learning.build_strategy_preview(
+                db, user_id=uid, account_id=account_id,
+                reference_time=cutoff,
+                objective_mapping=mapping,
+                role_policy=policy,
+                max_chars=max_chars,
+                publication_limit=publication_limit,
+                edit_pair_limit=edit_pair_limit,
+                retrieval_limit=retrieval_limit,
+                positive_min=positive_min, positive_max=positive_max,
+                contrast_min=contrast_min, contrast_max=contrast_max,
+                edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+                target_text=target,
+                objective=objective,
+                experiment_hypothesis=experiment_hypothesis,
+                hard_constraints=constraints)
+            # The provenance of the target stays visible in the evidence; a
+            # target without readable words keeps the similarity missing.
+            preview['evidence']['retrieval']['target_source'] = target_source
+        except HTTPException:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, _case_retrieval_error_detail(error)) from None
+        except Exception:
+            # A database error or any other internal failure answers with a
+            # fixed message: the SQL text, the stack and the credentials stay
+            # inside the server.
+            raise HTTPException(500, "策略预览失败，请稍后重试") from None
+    return preview
 
 
 @creator_router.post("/publications")
