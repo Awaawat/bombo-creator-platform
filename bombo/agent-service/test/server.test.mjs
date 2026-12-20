@@ -191,3 +191,51 @@ test("request abort propagates AbortSignal and disposes an initialized agent exa
     assert.equal(agentInput.signal.aborted, true); assert.equal(agentInput.disposed, 1);
   });
 });
+
+// T10.6.5 strategy package: an optional, strictly validated request field.
+const strategyCase = { role: "positive", case_id: "case-1", case_type: "publication", preference_provenance: "user", maturity_status: "measured", case_score: 1.5, title: "收纳好物清单", summary: "整理了收纳步骤" };
+const strategyPackage = {
+  objective: "提升收藏", policy_snapshot_id: 12, weights: { preference: 0.7 }, market_regime: "steady",
+  limitations: [{ code: "no_contrast_cases", message: "本次检索没有可用的对照案例。" }],
+  positive_cases: [strategyCase], contrast_cases: [], edit_cases: [],
+  experiment_hypothesis: "换成故事开头能提高完读", hard_constraints: ["不写教程步骤"],
+  decision_at: "2026-12-18T08:00:00+00:00", observation_watermark: "2026-12-18T08:00:00+00:00",
+  schema_version: "strategy-package-1",
+};
+
+test("copywriting endpoint accepts an optional strategy package and refuses an invalid one", async () => {
+  let received;
+  const output = { title: "真实故事", body: "经过整理的故事正文", hashtags: ["收纳故事"] };
+  await withServer({ deps: { createCopywritingTurn: async (input) => { received = input; return output; } } }, async (server) => {
+    const accepted = await send(server, { path: "/internal/copywriting", headers: authHeaders, body: { ...writingBody, strategy_package: strategyPackage } });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(received.strategyPackage, strategyPackage);
+    const nulled = await send(server, { path: "/internal/copywriting", headers: authHeaders, body: { ...writingBody, strategy_package: null } });
+    assert.equal(nulled.status, 200);
+    assert.equal(received.strategyPackage, null);
+    const absent = await send(server, { path: "/internal/copywriting", headers: authHeaders, body: writingBody });
+    assert.equal(absent.status, 200);
+    assert.equal(received.strategyPackage, null);
+    const invalid = [
+      { ...strategyPackage, unknown_field: 1 },
+      { ...strategyPackage, schema_version: "strategy-package-2" },
+      { ...strategyPackage, positive_cases: [{ ...strategyCase, extra: true }] },
+      { ...strategyPackage, positive_cases: [{ ...strategyCase, title: "标".repeat(201) }] },
+      { ...strategyPackage, positive_cases: [{ ...strategyCase, summary: "句".repeat(401) }] },
+      { ...strategyPackage, positive_cases: "not-an-array" },
+      { ...strategyPackage, decision_at: "2026/12/18 08:00" },
+      { ...strategyPackage, observation_watermark: "yesterday" },
+      { ...strategyPackage, weights: { preference: "not-a-number" } },
+      { ...strategyPackage, weights: { preference: null } },
+      { ...strategyPackage, limitations: [{ message: "没有 code" }] },
+      { ...strategyPackage, hard_constraints: [42] },
+      { ...strategyPackage, objective: 42 },
+      "not-an-object", [], 7, true,
+    ];
+    for (const value of invalid) {
+      const result = await send(server, { path: "/internal/copywriting", headers: authHeaders, body: { ...writingBody, strategy_package: value } });
+      assert.equal(result.status, 400, `expected 400 for ${JSON.stringify(value)}`);
+      assert.deepEqual(result.body, { error: "invalid_request" });
+    }
+  });
+});

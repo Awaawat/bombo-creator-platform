@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { createCreatorAgent, generateCopywritingTurn, type CreatorAgent, type ConflictAssessment, type Objective, type TopicRunResult } from "./creator-agent.js";
+import { createCreatorAgent, generateCopywritingTurn, STRATEGY_CASE_FIELDS, STRATEGY_PACKAGE_FIELDS, STRATEGY_PACKAGE_SCHEMA_VERSION, type CreatorAgent, type ConflictAssessment, type Objective, type StrategyPackage, type TopicRunResult } from "./creator-agent.js";
 import { getImageProvider, getMaxReferenceImages, type ImageGenerationRequest } from "./image-provider.js";
 
 const OBJECTIVES = new Set<Objective>(["reach", "followers", "leads", "revenue"]);
@@ -20,7 +20,7 @@ export interface CreatorHttpDependencies {
   generationTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   createAgent?: (options: { apiBaseUrl: string; accessToken: string; accountId: number; platform: "bilibili" | "xiaohongshu"; provider: string; modelId: string; apiKey: string; signal: AbortSignal; fetchImpl?: typeof fetch }) => Promise<CreatorAgent>;
-  createCopywritingTurn?: (input: { idea: string; userText: string; conversation: Array<{ role: string; text: string }>; skill: { name: string; instruction: string } | null; accountStrategy: Record<string, unknown>; sourceTopic: Record<string, unknown> | null; provider: string; modelId: string; apiKey: string; signal: AbortSignal }) => Promise<{ title: string; body: string; hashtags: string[] }>;
+  createCopywritingTurn?: (input: { idea: string; userText: string; conversation: Array<{ role: string; text: string }>; skill: { name: string; instruction: string } | null; accountStrategy: Record<string, unknown>; sourceTopic: Record<string, unknown> | null; strategyPackage?: StrategyPackage | null; provider: string; modelId: string; apiKey: string; signal: AbortSignal }) => Promise<{ title: string; body: string; hashtags: string[] }>;
 }
 
 function required(value: string | undefined, name: string): string {
@@ -65,16 +65,82 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks, size);
 }
 type ValidatedTopicRequest = { accountId: number; platform: "bilibili" | "xiaohongshu"; objective: Objective; idea: string; confirmedAssessment?: ConflictAssessment };
-type CopywritingRequest = { idea: string; userText: string; conversation: Array<{ role: "user" | "assistant"; text: string }>; skill: { name: string; instruction: string } | null; accountStrategy: Record<string, unknown>; sourceTopic: Record<string, unknown> | null };
+type CopywritingRequest = { idea: string; userText: string; conversation: Array<{ role: "user" | "assistant"; text: string }>; skill: { name: string; instruction: string } | null; accountStrategy: Record<string, unknown>; sourceTopic: Record<string, unknown> | null; strategy_package?: StrategyPackage | null };
+const COPYWRITING_KEYS = ["idea", "userText", "conversation", "skill", "accountStrategy", "sourceTopic"];
 const boundedText = (value: unknown, max: number) => typeof value === "string" && value.trim().length > 0 && Array.from(value).length <= max;
+/** A nullable bounded text: a missing value stays missing, it is never filled. */
+const nullableText = (value: unknown, max: number) => value === null || boundedText(value, max);
+const exact = (item: any, keys: readonly string[]) => item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === keys.length && keys.every(key => Object.hasOwn(item, key));
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const isoTimestamp = (value: unknown) => typeof value === "string" && ISO_TIMESTAMP.test(value) && !Number.isNaN(Date.parse(value));
+/** The bounded text limits of one case reference; they match the service side caps. */
+const STRATEGY_CASE_TITLE_MAX = 200;
+const STRATEGY_CASE_SUMMARY_MAX = 400;
+function validStrategyCase(value: unknown, role: "positive" | "contrast" | "edit"): boolean {
+  if (!exact(value, STRATEGY_CASE_FIELDS[role])) return false;
+  const item = value as Record<string, unknown>;
+  if (item.role !== role) return false;
+  if (!boundedText(item.case_id, 200)) return false;
+  if (!nullableText(item.case_type, 100) || !nullableText(item.preference_provenance, 100) || !nullableText(item.maturity_status, 100)) return false;
+  if (!(item.case_score === null || (typeof item.case_score === "number" && Number.isFinite(item.case_score)))) return false;
+  if (role === "edit") return nullableText(item.original_title, STRATEGY_CASE_TITLE_MAX) && nullableText(item.original_summary, STRATEGY_CASE_SUMMARY_MAX)
+    && nullableText(item.edited_title, STRATEGY_CASE_TITLE_MAX) && nullableText(item.edited_summary, STRATEGY_CASE_SUMMARY_MAX);
+  return nullableText(item.title, STRATEGY_CASE_TITLE_MAX) && nullableText(item.summary, STRATEGY_CASE_SUMMARY_MAX);
+}
+function validStrategyWeights(value: unknown): boolean {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const weights = value as Record<string, unknown>;
+  const keys = Object.keys(weights);
+  return keys.length <= 64 && keys.every((key) => boundedText(key, 64) && typeof weights[key] === "number" && Number.isFinite(weights[key] as number));
+}
+function validStrategyLimitations(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 100) return false;
+  return value.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const limitation = item as Record<string, unknown>;
+    if (!boundedText(limitation.code, 60)) return false;
+    return !Object.hasOwn(limitation, "message") || limitation.message === null || boundedText(limitation.message, 500);
+  });
+}
+function validHardConstraints(value: unknown): boolean {
+  if (value === null) return true;
+  if (!Array.isArray(value) || value.length > 50) return false;
+  return value.every((item) => boundedText(item, 500));
+}
+/**
+ * The strict gate of the strategy package.
+ *
+ * The field set must be exactly the package schema, the schema version must
+ * be the known one, and every value must be bounded. A package that carries
+ * an unknown field, an unknown version or an unbounded text is refused as a
+ * whole: the consumer never reads a partially understood package.
+ */
+function validStrategyPackage(value: unknown): value is StrategyPackage {
+  if (!exact(value, STRATEGY_PACKAGE_FIELDS)) return false;
+  const fields = value as Record<string, unknown>;
+  if (fields.schema_version !== STRATEGY_PACKAGE_SCHEMA_VERSION) return false;
+  if (!nullableText(fields.objective, 500)) return false;
+  if (!(fields.policy_snapshot_id === null || (Number.isSafeInteger(fields.policy_snapshot_id) && (fields.policy_snapshot_id as number) > 0))) return false;
+  if (!validStrategyWeights(fields.weights)) return false;
+  if (!nullableText(fields.market_regime, 200)) return false;
+  if (!validStrategyLimitations(fields.limitations)) return false;
+  const roles: Array<[string, "positive" | "contrast" | "edit"]> = [["positive_cases", "positive"], ["contrast_cases", "contrast"], ["edit_cases", "edit"]];
+  if (!roles.every(([field, role]) => { const cases = fields[field]; return Array.isArray(cases) && cases.length <= 20 && cases.every((item) => validStrategyCase(item, role)); })) return false;
+  if (!nullableText(fields.experiment_hypothesis, 1000)) return false;
+  if (!validHardConstraints(fields.hard_constraints)) return false;
+  if (!isoTimestamp(fields.decision_at) || !isoTimestamp(fields.observation_watermark)) return false;
+  return true;
+}
 function validCopywritingRequest(value: unknown): value is CopywritingRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const body = value as Record<string, unknown>;
-  const exact = (item: any, keys: string[]) => item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === keys.length && keys.every(key => Object.hasOwn(item,key));
-  if (!exact(body,["idea","userText","conversation","skill","accountStrategy","sourceTopic"]) || !boundedText(body.idea,4000) || !boundedText(body.userText,4000) || !Array.isArray(body.conversation) || body.conversation.length>40 || !body.accountStrategy || typeof body.accountStrategy !== "object" || Array.isArray(body.accountStrategy) || ![null,undefined].includes(body.sourceTopic as null|undefined) && (typeof body.sourceTopic !== "object" || Array.isArray(body.sourceTopic))) return false;
+  const hasPackage = Object.hasOwn(body, "strategy_package");
+  if (!exact(body, hasPackage ? [...COPYWRITING_KEYS, "strategy_package"] : COPYWRITING_KEYS) || !boundedText(body.idea,4000) || !boundedText(body.userText,4000) || !Array.isArray(body.conversation) || body.conversation.length>40 || !body.accountStrategy || typeof body.accountStrategy !== "object" || Array.isArray(body.accountStrategy) || ![null,undefined].includes(body.sourceTopic as null|undefined) && (typeof body.sourceTopic !== "object" || Array.isArray(body.sourceTopic))) return false;
   if (!(body.conversation as unknown[]).every((turn:any)=>exact(turn,["role","text"]) && ["user","assistant"].includes(turn.role) && boundedText(turn.text,turn.role === 'user' ? 4000 : 132000))) return false;
   if (body.skill !== null) { const skill=body.skill as Record<string,unknown>; if (!exact(skill,["name","instruction"]) || !boundedText(skill.name,80) || !boundedText(skill.instruction,8000)) return false; }
   if (body.sourceTopic !== null && (!body.sourceTopic || Array.isArray(body.sourceTopic) || Object.keys(body.sourceTopic as object).length>16)) return false;
+  if (hasPackage && body.strategy_package !== null && !validStrategyPackage(body.strategy_package)) return false;
   return true;
 }
 function validCopywritingResult(value: unknown): value is {title:string;body:string;hashtags:string[]} {
@@ -159,7 +225,8 @@ export function createCreatorHttpServer(deps: CreatorHttpDependencies = {}): Ser
           req.once("aborted",onAborted);res.once("close",onClose);
           const timer=setTimeout(()=>{timedOut=true;controller.abort();send(res,504,{error:"request_timeout"});},config.generationTimeoutMs);
           try {
-            const result = await (deps.createCopywritingTurn ?? generateCopywritingTurn)({ ...parsed, provider: config.provider, modelId: config.modelId, apiKey: config.apiKey, signal: controller.signal });
+            const { strategy_package: strategyPackage, ...writingInput } = parsed;
+            const result = await (deps.createCopywritingTurn ?? generateCopywritingTurn)({ ...writingInput, strategyPackage: strategyPackage ?? null, provider: config.provider, modelId: config.modelId, apiKey: config.apiKey, signal: controller.signal });
             if (controller.signal.aborted) return;
             if (!validCopywritingResult(result)) { send(res, 502, { error: "invalid_upstream_response" }); return; }
             send(res, 200, result);
