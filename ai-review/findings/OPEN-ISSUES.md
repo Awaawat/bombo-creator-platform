@@ -1,7 +1,8 @@
 # BOMBO 未解决问题清单
 
-**最后更新**: 2026-12-21
+**最后更新**: 2026-12-21（P0-A 已修复，P0-B 实施中）
 **来源**: `bombo-friend/BOMBO-PROJECT-STATUS-FOR-GPT6.md`（Round 3 全项目调查）+ GPT-6 审查回复（Round 1）
+**在线版本**: https://github.com/Awaawat/bombo-creator-platform/tree/main/ai-review/findings
 
 优先级定义：
 - **P0** 阻断核心能力或存在数据正确性/安全风险
@@ -17,8 +18,8 @@
 
 | ID | 问题 | 状态 | 证据 / 位置 |
 |----|------|------|-------------|
-| **P0-A** | `creator_content_scores` 无生产写入路径 → 正向案例恒空、0.25 奖励权重恒缺席 | `IN-PROGRESS` | 服务层 `calculate_publication_scores` 已存在（`creator_feedback_learning.py:597`），路由层只有 GET（`creator_router.py:1066`），缺 POST。verifier 卡在 `test_creator_feedback.py:800` 的 405 |
-| **P0-B** | 公开 API 不传 `semantic_similarity` → 对照案例结构性不可达 | `OPEN` | 路由 `creator_router.py:869` 调用 `retrieve_account_case_package` 时漏传 `semantic_similarity` / `diversity_groups`；全仓库除服务自身外零命中相似度实现 |
+| **P0-A** | `creator_content_scores` 无生产写入路径 → 正向案例恒空、0.25 奖励权重恒缺席 | `FIXED` | 提交 `a8e69c3`；新增 `POST /api/creator/publications/{id}/feedback-scores`；verifier 由 405 失败转为全绿；pytest 180 → 190 |
+| **P0-B** | 公开 API 不传 `semantic_similarity` → 对照案例结构性不可达 | `IN-PROGRESS` | 路由 `creator_router.py:869` 调用 `retrieve_account_case_package` 时漏传 `semantic_similarity` / `diversity_groups`；全仓库除服务自身外零命中相似度实现。修复方案：候选组装阶段算确定性关键词/主题相似度（不引入 pgvector） |
 | **P0-3** | T10.6 策略包接入文案生成完全未开始 | `OPEN` | 微任务包 26 个子任务已完成 17 个；T10.6.1–T10.6.8 全未开始 |
 | **P0-4** | 全新环境建不出 creator 表 | `OPEN` | `migration_creator_*.sql` 未纳入 `init_db.sql`，`deploy.sh` 不执行迁移 |
 
@@ -70,6 +71,7 @@
 | **P0-1 (旧)** | 评分查询未按 as-of 过滤 | `FIXED` | `77641a3` | `test_future_scores_excluded_from_as_of_retrieval` 等 4 个新测试 |
 | **P0-2 (旧)** | user_edit freshness 恒缺失 | `FIXED` | `77641a3` | `test_user_edit_case_uses_draft_version_created_at` 等 3 个新测试 |
 | **P0-3 (旧)** | 未来草稿版本进入历史检索 | `FIXED` | `77641a3` | `test_future_draft_versions_excluded_from_historical_retrieval` 等 3 个新测试 |
+| **P0-A (新)** | `creator_content_scores` 无生产写入路径 | `FIXED` | `a8e69c3` | `test_score_write_api_*` 等 10 个新测试；`node verify/creator.mjs` 全绿 |
 | **Minor-2 (旧)** | `min`/`max` 未校验 | `FIXED` | — | API 与 Service 双层校验 |
 | — | SQL 注入、账号隔离、Agent 鉴权、凭据加密 | `FIXED`（审查通过） | — | 全仓库 SQL 参数绑定；查询绑定 user_id + account_id |
 
