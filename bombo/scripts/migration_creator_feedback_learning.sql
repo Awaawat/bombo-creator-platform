@@ -178,4 +178,34 @@ CREATE INDEX IF NOT EXISTS idx_creator_generation_contexts_decision_at
 CREATE INDEX IF NOT EXISTS idx_creator_generation_contexts_session
     ON creator_generation_contexts(user_id, account_id, draft_session_id, decision_at);
 
+-- T10.6.4: strategy confirmations. One row records that the user explicitly
+-- confirmed one strategy package: the confirmation is bound to the user, the
+-- account, the draft session and the policy snapshot, and it stores the
+-- fingerprint of the confirmed strategy inputs. The fingerprint is the
+-- content bound of the row: a generation whose inputs differ from the
+-- confirmed ones does not match the row. The unique key makes a repeated
+-- confirmation idempotent: the same binding and the same fingerprint are one
+-- row, never two.
+CREATE TABLE IF NOT EXISTS creator_strategy_confirmations (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    account_id BIGINT NOT NULL,
+    draft_session_id BIGINT,
+    policy_snapshot_id BIGINT NOT NULL,
+    fingerprint VARCHAR(128) NOT NULL,
+    confirmed_at TIMESTAMPTZ NOT NULL,
+    decision_at TIMESTAMPTZ NOT NULL,
+    observation_watermark TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE NULLS NOT DISTINCT (user_id, account_id, draft_session_id, policy_snapshot_id, fingerprint),
+    FOREIGN KEY (user_id, account_id) REFERENCES creator_accounts(user_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, draft_session_id) REFERENCES creator_draft_sessions(user_id, id) ON DELETE RESTRICT
+);
+-- NULLS NOT DISTINCT (PostgreSQL 15+) treats a repeated NULL draft session as
+-- the same key, so the service's plain column-list ON CONFLICT infers this
+-- constraint and a repeated confirmation never writes a second row.
+CREATE INDEX IF NOT EXISTS idx_creator_strategy_confirmations_lookup
+    ON creator_strategy_confirmations(user_id, account_id, policy_snapshot_id, draft_session_id, confirmed_at DESC);
+
 COMMIT;

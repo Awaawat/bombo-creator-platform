@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 from uuid import uuid4
 
@@ -3353,8 +3353,12 @@ def build_strategy_preview(db, *, user_id: int, account_id: int, reference_time,
     """
     if user_id is None or account_id is None:
         raise ValueError('user_id and account_id are required')
+    # The read happens at one cutoff: the decision moment, the observation
+    # watermark and the fingerprint of the package all name that same moment,
+    # so the client can confirm exactly this read by sending the moment back.
+    cutoff = _case_cutoff(reference_time)
     read = _strategy_package_read(
-        db, user_id=user_id, account_id=account_id, reference_time=reference_time,
+        db, user_id=user_id, account_id=account_id, reference_time=cutoff,
         role_policy=role_policy,
         positive_min=positive_min, positive_max=positive_max,
         contrast_min=contrast_min, contrast_max=contrast_max,
@@ -3365,10 +3369,410 @@ def build_strategy_preview(db, *, user_id: int, account_id: int, reference_time,
         hard_constraints=hard_constraints, objective_mapping=objective_mapping,
         publication_limit=publication_limit, edit_pair_limit=edit_pair_limit)
     package = read['package']
+    confirmation = _strategy_preview_confirmation(package)
+    # The fingerprint of the very inputs of this read: it is what the client
+    # sends back to confirm, and the server recomputes it before it records
+    # the confirmation (T10.6.4).
+    confirmation['fingerprint'] = strategy_package_fingerprint(
+        role_policy=role_policy, objective_mapping=objective_mapping,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, publication_limit=publication_limit,
+        edit_pair_limit=edit_pair_limit, retrieval_limit=retrieval_limit,
+        target_text=target_text, objective=objective,
+        experiment_hypothesis=experiment_hypothesis,
+        hard_constraints=hard_constraints, reference_time=cutoff)
     return {
         'strategy_package': package,
         'evidence': read['evidence'],
         'limitations': list(package['limitations']),
-        'confirmation': _strategy_preview_confirmation(package),
+        'confirmation': confirmation,
         'schema_version': STRATEGY_PACKAGE_SCHEMA_VERSION,
     }
+
+
+# T10.6.4 explicit strategy confirmation
+
+# The version label of the confirmation record. A confirmation is a server
+# side fact with its own schema, never a flag of the browser.
+STRATEGY_CONFIRMATION_SCHEMA_VERSION = 'strategy-confirmation-1'
+
+# The version label of the fingerprint: the digest of the strategy inputs.
+STRATEGY_FINGERPRINT_VERSION = 'strategy-fingerprint-1'
+
+# How long one confirmation stays usable. The expiry is the time bound of
+# the confirmation itself; the fingerprint is the content bound of it.
+STRATEGY_CONFIRMATION_TTL_SECONDS = 24 * 60 * 60
+
+# The fixed failures of the confirmation state machine. Every code has one
+# fixed message, and no message ever names the expected value: the right
+# fingerprint, the right snapshot and the right session stay inside the
+# service, so a failed confirmation never tells a caller what to send.
+STRATEGY_CONFIRMATION_ERRORS = {
+    'strategy_not_confirmed':
+        '策略尚未确认，请先预览并确认策略包。',
+    'strategy_confirmation_stale':
+        '策略确认与当前策略包不一致，请重新预览并确认。',
+    'strategy_confirmation_expired':
+        '策略确认已过期，请重新预览并确认。',
+    'strategy_fingerprint_mismatch':
+        '策略指纹与服务端读取的策略参数不一致，请重新预览策略包。',
+    'strategy_confirmation_unavailable':
+        '账号没有激活的策略快照，无法确认策略。',
+}
+
+# The inputs the fingerprint covers. Every input that can change the content
+# of a strategy package is in this list, so two reads with the same list
+# produce the same fingerprint and a read with a changed input produces
+# another one.
+STRATEGY_FINGERPRINT_FIELDS = (
+    'role_policy',
+    'objective_mapping',
+    'positive_min',
+    'positive_max',
+    'contrast_min',
+    'contrast_max',
+    'edit_pair_min',
+    'edit_pair_max',
+    'max_chars',
+    'publication_limit',
+    'edit_pair_limit',
+    'retrieval_limit',
+    'target_text',
+    'objective',
+    'experiment_hypothesis',
+    'hard_constraints',
+    'reference_time',
+)
+
+
+class StrategyConfirmationError(Exception):
+    """One fixed failure of the strategy confirmation.
+
+    The code is the machine readable reason and the message is the fixed
+    text of that code. The message never carries the expected fingerprint,
+    the expected snapshot, the expected session, SQL or any other internal
+    detail: a caller that fails learns that it has to preview again, not
+    what to send.
+    """
+
+    def __init__(self, code: str):
+        if code not in STRATEGY_CONFIRMATION_ERRORS:
+            raise ValueError('unknown strategy confirmation code')
+        self.code = code
+        self.message = STRATEGY_CONFIRMATION_ERRORS[code]
+        super().__init__(self.message)
+
+
+def _fingerprint_value(value):
+    """The canonical form of one fingerprint input.
+
+    A missing value stays None and is never turned into a zero or an empty
+    string. A mapping is canonical by its sorted keys, a list keeps its
+    order, and a moment is canonical as its UTC ISO form, so the same
+    instant always produces the same digest.
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return _case_cutoff(value).isoformat()
+    if isinstance(value, dict):
+        return {str(key): _fingerprint_value(value[key])
+                for key in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_fingerprint_value(item) for item in value]
+    return str(value)
+
+
+def strategy_package_fingerprint(*, role_policy=None, objective_mapping=None,
+                                 positive_min=1, positive_max=3,
+                                 contrast_min=1, contrast_max=2,
+                                 edit_pair_min=1, edit_pair_max=2,
+                                 max_chars=MAX_CASE_CONTEXT_CHARS,
+                                 publication_limit=20, edit_pair_limit=10,
+                                 retrieval_limit=MAX_RETRIEVAL_LIMIT,
+                                 target_text=None, objective=None,
+                                 experiment_hypothesis=None,
+                                 hard_constraints=None, reference_time=None) -> str:
+    """The deterministic fingerprint of one set of strategy package inputs.
+
+    The fingerprint is a digest, never the text: it says whether two reads
+    described the same strategy, and it can be compared without leaking what
+    the strategy said. The same inputs always produce the same digest, and
+    any change of an input changes the digest, so a confirmation of one read
+    cannot be reused for a read with different parameters.
+
+    The covered inputs are exactly the ones that shape the content of a
+    strategy package: the role policy, the objective mapping, the role count
+    and size limits, the target text, the objective, the experiment
+    hypothesis, the hard constraints and the reference moment. The hard
+    constraints are canonical by their sorted content, because their order
+    does not change the package.
+
+    Every caller must pass the same values it used for the read it
+    confirms: the defaults of this function are the defaults of the
+    strategy read, and a caller that passes other values must pass them
+    here as well.
+    """
+    if isinstance(hard_constraints, (list, tuple)):
+        constraints = sorted(hard_constraints, key=str)
+    else:
+        constraints = hard_constraints
+    payload = {
+        'version': STRATEGY_FINGERPRINT_VERSION,
+        'role_policy': _fingerprint_value(role_policy),
+        'objective_mapping': _fingerprint_value(objective_mapping),
+        'positive_min': _fingerprint_value(positive_min),
+        'positive_max': _fingerprint_value(positive_max),
+        'contrast_min': _fingerprint_value(contrast_min),
+        'contrast_max': _fingerprint_value(contrast_max),
+        'edit_pair_min': _fingerprint_value(edit_pair_min),
+        'edit_pair_max': _fingerprint_value(edit_pair_max),
+        'max_chars': _fingerprint_value(max_chars),
+        'publication_limit': _fingerprint_value(publication_limit),
+        'edit_pair_limit': _fingerprint_value(edit_pair_limit),
+        'retrieval_limit': _fingerprint_value(retrieval_limit),
+        'target_text': _fingerprint_value(target_text),
+        'objective': _fingerprint_value(objective),
+        'experiment_hypothesis': _fingerprint_value(experiment_hypothesis),
+        'hard_constraints': _fingerprint_value(constraints),
+        'reference_time': _fingerprint_value(reference_time),
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                           separators=(',', ':'))
+    return 'sha256:' + hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _confirmation_moment(now=None) -> datetime:
+    """The one moment of one confirmation.
+
+    confirmed_at, decision_at and observation_watermark are the same moment:
+    the clock is read once and never per field, so a confirmation can never
+    carry three different timestamps.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if getattr(now, 'tzinfo', None) is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _confirmation_owner(db, *, user_id: int, account_id: int) -> None:
+    """The caller owns the account the confirmation belongs to."""
+    row = db.execute(text("""
+        SELECT id FROM creator_accounts
+        WHERE user_id=:uid AND id=:aid
+    """), {'uid': user_id, 'aid': account_id}).mappings().first()
+    if row is None:
+        raise StrategyConfirmationError('strategy_not_confirmed')
+
+
+def confirm_strategy_package(db, *, user_id: int, account_id: int,
+                              fingerprint: str, role_policy: dict,
+                              draft_session_id: int | None = None,
+                              policy_snapshot_id: int | None = None,
+                              objective_mapping: dict | None = None,
+                              positive_min: int = 1, positive_max: int = 3,
+                              contrast_min: int = 1, contrast_max: int = 2,
+                              edit_pair_min: int = 1, edit_pair_max: int = 2,
+                              max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                              publication_limit: int = 20,
+                              edit_pair_limit: int = 10,
+                              retrieval_limit: int = MAX_RETRIEVAL_LIMIT,
+                              target_text: str | None = None,
+                              objective: str | None = None,
+                              experiment_hypothesis: str | None = None,
+                              hard_constraints: list | None = None,
+                              reference_time=None, now=None) -> dict:
+    """Record that the user explicitly confirmed one strategy package.
+
+    The confirmation is a server side fact, never a browser flag: the caller
+    sends the fingerprint of the package it confirmed, and the service
+    recomputes the fingerprint from the inputs of the request. A fingerprint
+    that does not match the recomputed one is refused, so a caller can not
+    confirm a package it never described.
+
+    The record binds the confirmation to the user, the account, the draft
+    session (when there is one) and the active policy snapshot, and it stores
+    the fingerprint of the confirmed inputs. The unique key of the table
+    makes the write idempotent: repeating the same confirmation returns the
+    same record instead of a second row.
+
+    The service calls no model, it calls no Node agent and it writes no
+    generation context: it only records that the user confirmed. The
+    generation context of T10.6.2 belongs to the generation itself.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise ValueError('fingerprint must be a non-empty string')
+    expected = strategy_package_fingerprint(
+        role_policy=role_policy, objective_mapping=objective_mapping,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, publication_limit=publication_limit,
+        edit_pair_limit=edit_pair_limit, retrieval_limit=retrieval_limit,
+        target_text=target_text, objective=objective,
+        experiment_hypothesis=experiment_hypothesis,
+        hard_constraints=hard_constraints, reference_time=reference_time)
+    if fingerprint.strip() != expected:
+        # The fingerprint does not describe the parameters of this request.
+        raise StrategyConfirmationError('strategy_fingerprint_mismatch')
+    # The role policy has to be an executable one: a confirmation of a
+    # policy the service would refuse later is not a confirmation.
+    _role_policy_values(role_policy)
+    _confirmation_owner(db, user_id=user_id, account_id=account_id)
+    snapshot = get_active_policy_snapshot(db, user_id=user_id, account_id=account_id)
+    if snapshot is None:
+        raise StrategyConfirmationError('strategy_confirmation_unavailable')
+    active_snapshot_id = snapshot['id']
+    if policy_snapshot_id is not None and policy_snapshot_id != active_snapshot_id:
+        # The caller confirmed another policy version than the active one.
+        raise StrategyConfirmationError('strategy_confirmation_stale')
+    if draft_session_id is not None and not draft_session_owned(
+            db, user_id=user_id, account_id=account_id,
+            draft_session_id=draft_session_id):
+        raise StrategyConfirmationError('strategy_not_confirmed')
+    moment = _confirmation_moment(now)
+    expires_at = moment + timedelta(seconds=STRATEGY_CONFIRMATION_TTL_SECONDS)
+    parameters = {
+        'uid': user_id, 'aid': account_id, 'session': draft_session_id,
+        'snapshot': active_snapshot_id, 'fingerprint': expected,
+        'confirmed_at': moment, 'decision_at': moment,
+        'watermark': moment, 'expires_at': expires_at,
+    }
+    row = db.execute(text("""
+        INSERT INTO creator_strategy_confirmations(
+            user_id, account_id, draft_session_id, policy_snapshot_id,
+            fingerprint, confirmed_at, decision_at, observation_watermark,
+            expires_at)
+        VALUES (:uid, :aid, :session, :snapshot, :fingerprint,
+                :confirmed_at, :decision_at, :watermark, :expires_at)
+        ON CONFLICT (user_id, account_id, draft_session_id, policy_snapshot_id,
+                     fingerprint)
+        DO NOTHING
+        RETURNING *
+    """), parameters).mappings().first()
+    if row is None:
+        # The same confirmation was recorded before: the existing row is the
+        # answer, so repeating the request changes nothing.
+        row = db.execute(text("""
+            SELECT * FROM creator_strategy_confirmations
+            WHERE user_id=:uid AND account_id=:aid
+              AND policy_snapshot_id=:snapshot
+              AND draft_session_id IS NOT DISTINCT FROM :session
+              AND fingerprint=:fingerprint
+            ORDER BY confirmed_at DESC, id DESC
+            LIMIT 1
+        """), parameters).mappings().first()
+    if row is None:
+        raise StrategyConfirmationError('strategy_not_confirmed')
+    return dict(row)
+
+
+def _confirmation_rows(db, *, user_id: int, account_id: int,
+                       policy_snapshot_id: int | None,
+                       draft_session_id: int | None) -> list[dict]:
+    """The confirmations of one binding, newest first.
+
+    The read is bound to the user and the account, so a confirmation of
+    another account can never appear here.
+    """
+    rows = db.execute(text("""
+        SELECT * FROM creator_strategy_confirmations
+        WHERE user_id=:uid AND account_id=:aid
+          AND policy_snapshot_id=:snapshot
+          AND draft_session_id IS NOT DISTINCT FROM :session
+        ORDER BY confirmed_at DESC, id DESC
+    """), {'uid': user_id, 'aid': account_id, 'snapshot': policy_snapshot_id,
+          'session': draft_session_id}).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def require_confirmed_strategy(db, *, user_id: int, account_id: int,
+                               fingerprint: str, policy_snapshot_id: int,
+                               draft_session_id: int | None = None,
+                               now=None) -> dict:
+    """The gate of every generation: the confirmation of the caller.
+
+    The gate never trusts a browser flag. It looks the confirmation of the
+    caller up in the server side table and compares the fingerprint of the
+    record with the fingerprint of the strategy that is about to be
+    generated. A missing record, a record of another account, a record of
+    another draft session and a record of another policy snapshot are all
+    the same answer, and a record whose fingerprint differs from the current
+    strategy is refused as well.
+
+    Raises StrategyConfirmationError with a fixed code and a fixed message.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if policy_snapshot_id is None:
+        raise StrategyConfirmationError('strategy_not_confirmed')
+    rows = _confirmation_rows(
+        db, user_id=user_id, account_id=account_id,
+        policy_snapshot_id=policy_snapshot_id,
+        draft_session_id=draft_session_id)
+    if not rows:
+        raise StrategyConfirmationError('strategy_not_confirmed')
+    matched = [row for row in rows if row.get('fingerprint') == fingerprint]
+    if not matched:
+        # The confirmation exists, but it describes another strategy.
+        raise StrategyConfirmationError('strategy_confirmation_stale')
+    moment = _confirmation_moment(now)
+    for row in matched:
+        expires_at = row.get('expires_at')
+        if expires_at is None or expires_at > moment:
+            return row
+    raise StrategyConfirmationError('strategy_confirmation_expired')
+
+
+def strategy_confirmation_state(db, *, user_id: int, account_id: int,
+                                 fingerprint: str | None = None,
+                                 policy_snapshot_id: int | None = None,
+                                 draft_session_id: int | None = None,
+                                 now=None) -> dict:
+    """The confirmation state of one binding, without raising.
+
+    The state answers one question: is there a usable confirmation of this
+    user, this account, this draft session, this policy snapshot and this
+    fingerprint? The answer carries the fixed code of the failure, so the
+    caller can tell "never confirmed" from "expired" without the service
+    raising.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if policy_snapshot_id is None:
+        return {'confirmed': False,
+                'code': 'strategy_not_confirmed',
+                'message': STRATEGY_CONFIRMATION_ERRORS['strategy_not_confirmed'],
+                'confirmation': None}
+    rows = _confirmation_rows(
+        db, user_id=user_id, account_id=account_id,
+        policy_snapshot_id=policy_snapshot_id,
+        draft_session_id=draft_session_id)
+    if not rows:
+        return {'confirmed': False,
+                'code': 'strategy_not_confirmed',
+                'message': STRATEGY_CONFIRMATION_ERRORS['strategy_not_confirmed'],
+                'confirmation': None}
+    matched = rows if fingerprint is None else [
+        row for row in rows if row.get('fingerprint') == fingerprint]
+    if not matched:
+        return {'confirmed': False,
+                'code': 'strategy_confirmation_stale',
+                'message': STRATEGY_CONFIRMATION_ERRORS['strategy_confirmation_stale'],
+                'confirmation': None}
+    moment = _confirmation_moment(now)
+    for row in matched:
+        expires_at = row.get('expires_at')
+        if expires_at is None or expires_at > moment:
+            return {'confirmed': True, 'code': None,
+                    'message': '策略已确认，可以开始生成。',
+                    'confirmation': row}
+    return {'confirmed': False,
+            'code': 'strategy_confirmation_expired',
+            'message': STRATEGY_CONFIRMATION_ERRORS['strategy_confirmation_expired'],
+            'confirmation': None}

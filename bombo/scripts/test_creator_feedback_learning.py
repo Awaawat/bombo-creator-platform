@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 
 import pytest
 
+from src.services import creator_feedback_learning as feedback_learning
 from src.services.creator_feedback_learning import (
     METRIC_FIELDS,
     aggregate_publication_windows,
@@ -4940,8 +4941,8 @@ def _package_snapshot(**overrides):
     return snapshot
 
 
-def _package_db(**overrides):
-    """One account with an active snapshot and cases that reach the roles."""
+def _package_fixtures(**overrides):
+    """The fixtures of one account with an active snapshot."""
     fixtures = {
         'publications': [
             _candidate_publication(7, title='高表现发布',
@@ -4968,7 +4969,12 @@ def _package_db(**overrides):
         'snapshot': _package_snapshot(),
     }
     fixtures.update(overrides)
-    return _StrategyPackageDB(**fixtures)
+    return fixtures
+
+
+def _package_db(**overrides):
+    """One account with an active snapshot and cases that reach the roles."""
+    return _StrategyPackageDB(**_package_fixtures(**overrides))
 
 
 def test_strategy_package_schema_version_and_fields_are_fixed():
@@ -6122,3 +6128,596 @@ def test_strategy_preview_drops_a_sensitive_objective_instead_of_forwarding_it(m
     codes = {item['code'] for item in payload['limitations']}
     assert 'sensitive_text_dropped' in codes
     assert 'sk_live_abcdefghijklmnop' not in json.dumps(payload, ensure_ascii=False)
+
+
+# --- T10.6.4 explicit strategy confirmation ---------------------------------
+
+
+class _StrategyConfirmationDB(_StrategyPackageDB):
+    """Fake session of the strategy confirmation table.
+
+    The fake mirrors the SQL semantics of the table: the insert appends one
+    row unless the unique key of the row is already there, and the reads
+    apply exactly the user / account / snapshot / session predicates of the
+    statement. It has no update and no delete path, so a recorded
+    confirmation can only be appended to.
+    """
+
+    def __init__(self, *, accounts=None, **kwargs):
+        super().__init__(accounts=accounts, **kwargs)
+        self.confirmations: list[dict] = []
+        self.next_confirmation_id = 1
+
+    @staticmethod
+    def _key(row):
+        return (row['user_id'], row['account_id'], row['draft_session_id'],
+                row['policy_snapshot_id'], row['fingerprint'])
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'INSERT INTO creator_strategy_confirmations' in sql:
+            self.statements.append((sql, dict(params)))
+            row = {
+                'id': self.next_confirmation_id,
+                'user_id': params['uid'], 'account_id': params['aid'],
+                'draft_session_id': params.get('session'),
+                'policy_snapshot_id': params.get('snapshot'),
+                'fingerprint': params.get('fingerprint'),
+                'confirmed_at': params.get('confirmed_at'),
+                'decision_at': params.get('decision_at'),
+                'observation_watermark': params.get('watermark'),
+                'expires_at': params.get('expires_at'),
+                'created_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+            }
+            self.next_confirmation_id += 1
+            if any(self._key(stored) == self._key(row)
+                   for stored in self.confirmations):
+                # The unique key is already there: the insert writes nothing
+                # and returns no row.
+                return _FakeResult([])
+            self.confirmations.append(row)
+            return _FakeResult([row])
+        if 'FROM creator_strategy_confirmations' in sql:
+            self.statements.append((sql, dict(params)))
+            rows = [row for row in self.confirmations
+                    if row['user_id'] == params['uid']
+                    and row['account_id'] == params['aid']
+                    and row['policy_snapshot_id'] == params['snapshot']
+                    and row['draft_session_id'] == params.get('session')]
+            if params.get('fingerprint') is not None:
+                rows = [row for row in rows
+                        if row['fingerprint'] == params['fingerprint']]
+            rows = sorted(rows, key=lambda row: (row['confirmed_at'], row['id']),
+                          reverse=True)
+            if 'LIMIT 1' in sql:
+                rows = rows[:1]
+            return _FakeResult(rows)
+        if 'FROM creator_accounts' in sql and 'aid' in params:
+            self.statements.append((sql, dict(params)))
+            rows = [row for row in self.accounts
+                    if row['id'] == params['aid'] and row['user_id'] == params['uid']]
+            return _FakeResult(rows)
+        return super().execute(statement, params)
+
+
+def _confirmation_db(**overrides):
+    """One account with an active snapshot, the fixture of the preview."""
+    return _StrategyConfirmationDB(**_package_fixtures(**overrides))
+
+
+def _confirmation_client(monkeypatch, db, *, user_id=11):
+    """A TestClient of the creator router for the confirmation endpoints."""
+    return _case_retrieval_client(monkeypatch, db, user_id=user_id)
+
+
+def _preview_inputs(**overrides):
+    """The strategy inputs of the preview the confirmation tests use.
+
+    The values are the ones of a preview call with the explicit reference
+    time of the retrieval fixtures, so the fingerprint of the tests is the
+    fingerprint the server recomputes for the same inputs.
+    """
+    inputs = {
+        'role_policy': _role_policy(),
+        'objective_mapping': None,
+        'positive_min': 1, 'positive_max': 2,
+        'contrast_min': 0, 'contrast_max': 1,
+        'edit_pair_min': 1, 'edit_pair_max': 1,
+        'max_chars': 4000,
+        'publication_limit': 20, 'edit_pair_limit': 10, 'retrieval_limit': 10,
+        'target_text': None, 'objective': None,
+        'experiment_hypothesis': None, 'hard_constraints': None,
+        'reference_time': _retrieval_reference_time(),
+    }
+    inputs.update(overrides)
+    return inputs
+
+
+def _preview_fingerprint(**overrides):
+    """The fingerprint of the inputs the confirmation tests use."""
+    from src.services.creator_feedback_learning import strategy_package_fingerprint
+    return strategy_package_fingerprint(**_preview_inputs(**overrides))
+
+
+def _confirmation_body(**overrides):
+    """The body of a valid confirmation: the fingerprint of the preview and
+    the inputs of that very preview."""
+    body = {
+        'fingerprint': _preview_fingerprint(),
+        'role_policy': json.dumps(_role_policy(), ensure_ascii=False),
+        'reference_time': _retrieval_reference_time().isoformat(),
+        'positive_min': 1, 'positive_max': 2,
+        'contrast_min': 0, 'contrast_max': 1,
+        'edit_pair_min': 1, 'edit_pair_max': 1,
+        'max_chars': 4000,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_strategy_preview_exposes_the_fingerprint_of_the_read(monkeypatch):
+    """The preview hands the client the fingerprint of its own read: the
+    client confirms exactly the package it saw."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    payload = client.get('/api/creator/accounts/21/strategy-preview',
+                          params=_preview_params()).json()
+
+    assert payload['confirmation']['confirmed'] is False
+    assert payload['confirmation']['fingerprint'] == _preview_fingerprint()
+
+
+def test_strategy_confirmation_is_recorded_and_opens_the_generation_gate(monkeypatch):
+    """A confirmed package opens the gate of the generation."""
+    from src.services.creator_feedback_learning import require_confirmed_strategy
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post('/api/creator/accounts/21/strategy-confirmation',
+                           json=_confirmation_body())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['confirmed'] is True
+    record = payload['confirmation']
+    assert record['policy_snapshot_id'] == 901
+    assert record['draft_session_id'] is None
+    assert record['fingerprint'] == _preview_fingerprint()
+    assert record['confirmed_at']
+    assert record['expires_at']
+    assert record['schema_version'] == 'strategy-confirmation-1'
+    # The gate of the generation accepts the confirmed strategy.
+    gate = require_confirmed_strategy(
+        db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+        policy_snapshot_id=901)
+    assert gate['fingerprint'] == _preview_fingerprint()
+    assert gate['policy_snapshot_id'] == 901
+
+
+def test_strategy_confirmation_gate_refuses_an_unconfirmed_strategy():
+    """Without a confirmation the gate fails with the fixed code."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, require_confirmed_strategy)
+    db = _confirmation_db()
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+            policy_snapshot_id=901)
+
+    assert error.value.code == 'strategy_not_confirmed'
+    assert error.value.message == '策略尚未确认，请先预览并确认策略包。'
+
+
+def test_strategy_confirmation_refuses_a_browser_confirmation_flag(monkeypatch):
+    """A browser flag is not a confirmation: the body model forbids extra
+    fields, so "confirmed": true never reaches the service."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    body = _confirmation_body()
+    body['confirmed'] = True
+    response = client.post('/api/creator/accounts/21/strategy-confirmation',
+                           json=body)
+
+    assert response.status_code == 422
+    assert db.confirmations == []
+    assert not [sql for sql, _ in db.statements
+                if 'creator_strategy_confirmations' in sql]
+
+
+def test_strategy_confirmation_refuses_a_tampered_fingerprint(monkeypatch):
+    """The fingerprint is the server side truth: a digest that does not
+    describe the parameters of the request is refused."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post(
+        '/api/creator/accounts/21/strategy-confirmation',
+        json=_confirmation_body(fingerprint='sha256:' + '0' * 64))
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_fingerprint_mismatch'
+    assert db.confirmations == []
+
+
+def test_strategy_confirmation_is_bound_to_the_role_policy(monkeypatch):
+    """A confirmation of one policy does not open the gate for another one:
+    the changed policy has another fingerprint."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, require_confirmed_strategy)
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+
+    other = _preview_fingerprint(role_policy=_role_policy(
+        contrast_max_objective_reward=0.2))
+    assert other != _preview_fingerprint()
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=21, fingerprint=other,
+            policy_snapshot_id=901)
+
+    assert error.value.code == 'strategy_confirmation_stale'
+
+
+def test_strategy_confirmation_is_bound_to_the_account():
+    """The confirmation of one account never opens the gate of another one."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, confirm_strategy_package,
+        require_confirmed_strategy)
+    db = _confirmation_db(accounts=[{'id': 21, 'user_id': 11},
+                                    {'id': 22, 'user_id': 11}])
+    confirm_strategy_package(
+        db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+        **_preview_inputs())
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=22, fingerprint=_preview_fingerprint(),
+            policy_snapshot_id=901)
+
+    assert error.value.code == 'strategy_not_confirmed'
+
+
+def test_strategy_confirmation_refuses_the_account_of_another_user(monkeypatch):
+    """The account of another user is answered like an account that does not
+    exist, so the confirmation never reveals whether it exists."""
+    db = _confirmation_db(accounts=[{'id': 21, 'user_id': 11},
+                                    {'id': 22, 'user_id': 12}])
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post('/api/creator/accounts/22/strategy-confirmation',
+                            json=_confirmation_body())
+
+    assert response.status_code == 404
+    assert db.confirmations == []
+
+
+def test_strategy_confirmation_of_one_account_does_not_confirm_another(monkeypatch):
+    """The confirmation of one account is not the confirmation of another
+    one, also on the API level."""
+    db = _confirmation_db(accounts=[{'id': 21, 'user_id': 11},
+                                    {'id': 22, 'user_id': 11}])
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+
+    response = client.post('/api/creator/accounts/22/strategy-confirmation/verify',
+                            json=_confirmation_body())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['confirmed'] is False
+    assert payload['code'] in feedback_learning.STRATEGY_CONFIRMATION_ERRORS
+    assert payload['confirmation'] is None
+
+
+def test_strategy_confirmation_is_bound_to_the_draft_session(monkeypatch):
+    """A confirmation of one draft session does not open the gate of
+    another one."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, require_confirmed_strategy)
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body(draft_session_id=5))
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+            policy_snapshot_id=901, draft_session_id=7)
+
+    assert error.value.code == 'strategy_not_confirmed'
+    # The confirmation of the own session is still usable.
+    gate = require_confirmed_strategy(
+        db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+        policy_snapshot_id=901, draft_session_id=5)
+    assert gate['draft_session_id'] == 5
+
+
+def test_strategy_confirmation_is_bound_to_the_policy_snapshot(monkeypatch):
+    """A confirmation of one policy snapshot does not open the gate of
+    another one."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, require_confirmed_strategy)
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+            policy_snapshot_id=902)
+
+    assert error.value.code == 'strategy_not_confirmed'
+
+
+def test_strategy_confirmation_refuses_a_foreign_policy_snapshot(monkeypatch):
+    """A confirmation that names another policy snapshot than the active one
+    is refused, and nothing is recorded."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post(
+        '/api/creator/accounts/21/strategy-confirmation',
+        json=_confirmation_body(policy_snapshot_id=902))
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_confirmation_stale'
+    assert db.confirmations == []
+
+
+def test_strategy_confirmation_is_idempotent_for_the_same_request(monkeypatch):
+    """Repeating the same confirmation returns the same record: the write is
+    idempotent and never appends a second row."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    first = client.post('/api/creator/accounts/21/strategy-confirmation',
+                        json=_confirmation_body())
+    second = client.post('/api/creator/accounts/21/strategy-confirmation',
+                         json=_confirmation_body())
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()['confirmation']['id'] == second.json()['confirmation']['id']
+    assert len(db.confirmations) == 1
+
+
+def test_strategy_confirmation_calls_no_model_and_no_node_agent(monkeypatch):
+    """The confirmation is a server side fact: any outbound HTTP call would
+    fail the request, so a passing confirmation proves that no model was
+    called."""
+    import httpx
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('the strategy confirmation must not call any service')
+
+    monkeypatch.setattr(httpx, 'AsyncClient', forbidden)
+    monkeypatch.setattr(httpx, 'Client', forbidden)
+    monkeypatch.setattr(httpx, 'request', forbidden)
+    monkeypatch.delenv('CREATOR_AGENT_URL', raising=False)
+    monkeypatch.delenv('CREATOR_SERVICE_SECRET', raising=False)
+
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post('/api/creator/accounts/21/strategy-confirmation',
+                           json=_confirmation_body())
+
+    assert response.status_code == 200
+    assert 'generated' not in response.text
+
+
+def test_strategy_confirmation_never_writes_the_generation_context_table(monkeypatch):
+    """The confirmation writes no generation context: the context of T10.6.2
+    belongs to the generation itself."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    response = client.post('/api/creator/accounts/21/strategy-confirmation',
+                           json=_confirmation_body())
+
+    assert response.status_code == 200
+    statements = [sql for sql, _ in db.statements]
+    assert not [sql for sql in statements if 'creator_generation_contexts' in sql]
+    # The only write of the confirmation is the confirmation itself.
+    writes = [sql for sql in statements
+              if sql.strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE',
+                                                  'TRUNCATE'))]
+    assert len(writes) == 1
+    assert 'creator_strategy_confirmations' in writes[0]
+    assert 'creator_generation_contexts' not in response.text
+
+
+def test_strategy_confirmation_expires(monkeypatch):
+    """An expired confirmation opens no gate: the failure is the fixed code
+    of the expiry."""
+    from src.services.creator_feedback_learning import (
+        StrategyConfirmationError, require_confirmed_strategy)
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+    db.confirmations[0]['expires_at'] = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    with pytest.raises(StrategyConfirmationError) as error:
+        require_confirmed_strategy(
+            db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+            policy_snapshot_id=901)
+
+    assert error.value.code == 'strategy_confirmation_expired'
+    assert error.value.message == '策略确认已过期，请重新预览并确认。'
+
+
+def test_strategy_confirmation_state_reports_the_expired_confirmation(monkeypatch):
+    """The state of an expired confirmation is reported, not raised."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+    db.confirmations[0]['expires_at'] = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    response = client.post('/api/creator/accounts/21/strategy-confirmation/verify',
+                            json=_confirmation_body())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['confirmed'] is False
+    assert payload['code'] == 'strategy_confirmation_expired'
+
+
+def test_strategy_confirmation_verify_reports_the_confirmed_state(monkeypatch):
+    """The verify endpoint tells T10.6.6 whether the strategy is confirmed."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    before = client.post('/api/creator/accounts/21/strategy-confirmation/verify',
+                          json=_confirmation_body())
+    client.post('/api/creator/accounts/21/strategy-confirmation',
+                json=_confirmation_body())
+    after = client.post('/api/creator/accounts/21/strategy-confirmation/verify',
+                         json=_confirmation_body())
+
+    assert before.status_code == 200
+    assert before.json()['confirmed'] is False
+    assert before.json()['code'] == 'strategy_not_confirmed'
+    assert after.status_code == 200
+    assert after.json()['confirmed'] is True
+    assert after.json()['code'] is None
+    assert after.json()['confirmation']['fingerprint'] == _preview_fingerprint()
+
+
+def test_strategy_confirmation_requires_a_login(monkeypatch):
+    """The confirmation is an authenticated action."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.creator_router as creator_api
+    from src.api.creator_router import creator_router
+
+    db = _confirmation_db()
+    monkeypatch.setattr(creator_api, 'get_db_session', lambda: _SessionContext(db))
+    app = FastAPI()
+    app.include_router(creator_router)
+    client = TestClient(app)
+
+    response = client.post('/api/creator/accounts/21/strategy-confirmation',
+                            json=_confirmation_body())
+
+    assert response.status_code == 401
+    assert db.confirmations == []
+
+
+def test_strategy_package_fingerprint_is_deterministic_and_covers_the_inputs():
+    """The same inputs always produce the same digest, and every input that
+    shapes the package changes it."""
+    assert _preview_fingerprint() == _preview_fingerprint()
+    changed = {
+        'role_policy': _role_policy(contrast_max_objective_reward=0.2),
+        'objective_mapping': {'reach': 1.0},
+        'positive_min': 2, 'positive_max': 3,
+        'contrast_min': 1, 'contrast_max': 2,
+        'edit_pair_min': 2, 'edit_pair_max': 3,
+        'max_chars': 4001,
+        'publication_limit': 21, 'edit_pair_limit': 11, 'retrieval_limit': 11,
+        'target_text': '本周涨粉',
+        'objective': '本周涨粉',
+        'experiment_hypothesis': '标题带数字表现更好',
+        'hard_constraints': ['不夸大'],
+        'reference_time': datetime(2026, 2, 1, tzinfo=timezone.utc),
+    }
+    for name, value in changed.items():
+        assert _preview_fingerprint(**{name: value}) != _preview_fingerprint(), name
+
+
+def test_strategy_package_fingerprint_keeps_the_none_semantics():
+    """A missing value stays missing: None is never turned into a zero or an
+    empty string, so a missing input and an empty one differ."""
+    from src.services.creator_feedback_learning import strategy_package_fingerprint
+    without = strategy_package_fingerprint(role_policy=_role_policy())
+    with_empty = strategy_package_fingerprint(role_policy=_role_policy(),
+                                              objective_mapping={},
+                                              target_text='')
+    assert without != with_empty
+    assert strategy_package_fingerprint(
+        role_policy=_role_policy(), hard_constraints=['b', 'a']) == \
+        strategy_package_fingerprint(
+            role_policy=_role_policy(), hard_constraints=['a', 'b'])
+
+
+def test_strategy_confirmation_failures_never_leak_the_expected_values(monkeypatch):
+    """A refused confirmation names neither the expected fingerprint nor the
+    expected snapshot, session or account."""
+    db = _confirmation_db()
+    client = _confirmation_client(monkeypatch, db)
+
+    wrong_fingerprint = client.post(
+        '/api/creator/accounts/21/strategy-confirmation',
+        json=_confirmation_body(fingerprint='sha256:' + '0' * 64))
+    wrong_snapshot = client.post(
+        '/api/creator/accounts/21/strategy-confirmation',
+        json=_confirmation_body(policy_snapshot_id=902))
+
+    for response in (wrong_fingerprint, wrong_snapshot):
+        assert response.status_code == 409
+        text = response.text
+        assert _preview_fingerprint() not in text
+        assert '901' not in text
+        assert '902' not in text
+        assert 'SELECT' not in text.upper()
+        assert 'sql' not in text.lower()
+        assert 'creator_strategy_confirmations' not in text
+
+
+def test_strategy_confirmation_error_codes_have_one_fixed_message():
+    """Every failure has one fixed message, and the message never names an
+    expected value."""
+    from src.services.creator_feedback_learning import (
+        STRATEGY_CONFIRMATION_ERRORS, StrategyConfirmationError)
+    for code, message in STRATEGY_CONFIRMATION_ERRORS.items():
+        error = StrategyConfirmationError(code)
+        assert error.code == code
+        assert error.message == message
+        assert 'sha256' not in message
+        assert 'SELECT' not in message
+
+
+def test_strategy_confirmation_service_has_no_update_or_delete_path():
+    """The confirmation is append only: the service never updates and never
+    deletes a confirmation."""
+    from src.services.creator_feedback_learning import (
+        confirm_strategy_package, require_confirmed_strategy)
+    db = _confirmation_db()
+    confirm_strategy_package(
+        db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+        **_preview_inputs())
+    require_confirmed_strategy(
+        db, user_id=11, account_id=21, fingerprint=_preview_fingerprint(),
+        policy_snapshot_id=901)
+
+    statements = [sql for sql, _ in db.statements]
+    assert not [sql for sql in statements
+                if sql.strip().upper().startswith(('UPDATE', 'DELETE', 'TRUNCATE'))]
+
+
+def test_strategy_confirmation_migration_sql_is_idempotent_and_append_only():
+    """The migration of the confirmation table can be applied repeatedly and
+    carries no update or delete path."""
+    from pathlib import Path
+    migration = Path('scripts/migration_creator_feedback_learning.sql').read_text(encoding='utf-8')
+    assert 'CREATE TABLE IF NOT EXISTS creator_strategy_confirmations' in migration
+    for column in ('user_id', 'account_id', 'draft_session_id',
+                   'policy_snapshot_id', 'fingerprint', 'confirmed_at',
+                   'decision_at', 'observation_watermark', 'expires_at',
+                   'created_at'):
+        assert column in migration, f'migration missing {column}'
+    assert 'UNIQUE NULLS NOT DISTINCT' in migration
+    table_body = migration.split('creator_strategy_confirmations (', 1)[1]
+    table_body = table_body.split(');', 1)[0]
+    assert 'UPDATE' not in table_body.upper()
+    assert 'DELETE FROM' not in table_body.upper()

@@ -425,6 +425,43 @@ try {
   }
   console.log('T10.6.2 generation context table (creator_generation_contexts) exists after repeated migration OK');
 
+  // T10.6.4 regression: the strategy confirmation table of one explicit user
+  // confirmation must exist after the repeated migration, with the unique
+  // key that makes a repeated confirmation idempotent.
+  const confirmationTableExists = await db.query(
+    `SELECT COUNT(*)::int AS count FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_name = 'creator_strategy_confirmations'`);
+  if (confirmationTableExists.rows[0].count !== 1) {
+    throw new Error('creator_strategy_confirmations must exist after the repeated feedback learning migration');
+  }
+  const confirmationColumns = new Set((await db.query(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'creator_strategy_confirmations'`)).rows
+    .map(row => row.column_name));
+  for (const column of ['user_id', 'account_id', 'draft_session_id', 'policy_snapshot_id',
+    'fingerprint', 'confirmed_at', 'decision_at', 'observation_watermark',
+    'expires_at', 'created_at']) {
+    if (!confirmationColumns.has(column)) throw new Error(`creator_strategy_confirmations missing ${column}`);
+  }
+  const confirmationUnique = await db.query(
+    `SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'public' AND tablename = 'creator_strategy_confirmations'
+       AND indexdef LIKE '%UNIQUE%'`);
+  const confirmationIdentity = confirmationUnique.rows.find(row =>
+    /fingerprint/i.test(row.indexdef) && /draft_session_id/i.test(row.indexdef));
+  if (!confirmationIdentity) {
+    throw new Error('creator_strategy_confirmations must carry one unique key on the confirmation identity');
+  }
+  const confirmationIndex = await db.query(`
+    SELECT COUNT(*)::int AS count FROM pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'creator_strategy_confirmations'
+      AND indexname = 'idx_creator_strategy_confirmations_lookup'
+  `);
+  if (confirmationIndex.rows[0].count !== 1) {
+    throw new Error('idx_creator_strategy_confirmations_lookup must exist');
+  }
+  console.log('T10.6.4 strategy confirmation table (creator_strategy_confirmations) exists after repeated migration OK');
+
   const caseRetrieval = await db.query(`
     SELECT c.case_role, c.case_id, c.case_score, c.case_text_chars, c.case_duplicate
     FROM (

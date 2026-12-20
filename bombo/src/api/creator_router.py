@@ -820,6 +820,19 @@ def _case_role_policy(raw: Optional[str]) -> dict:
     return _case_json_object(raw, "role_policy")
 
 
+def _case_role_count_ranges(positive_min: int, positive_max: int,
+                            contrast_min: int, contrast_max: int,
+                            edit_pair_min: int, edit_pair_max: int) -> None:
+    """The role count ranges of the caller; a minimum above its maximum is
+    refused instead of being silently corrected."""
+    if positive_min > positive_max:
+        raise HTTPException(422, "角色数量区间无效：正向案例最低数量不能高于最高数量")
+    if contrast_min > contrast_max:
+        raise HTTPException(422, "角色数量区间无效：对照案例最低数量不能高于最高数量")
+    if edit_pair_min > edit_pair_max:
+        raise HTTPException(422, "角色数量区间无效：修改对最低数量不能高于最高数量")
+
+
 def _case_retrieval_error_detail(error: ValueError) -> str:
     """Map a service validation error to a controlled 422 message.
 
@@ -996,12 +1009,9 @@ def preview_account_strategy(
     mapping = _case_objective_mapping(objective_mapping)
     policy = _case_role_policy(role_policy)
     constraints = _case_hard_constraints(hard_constraints)
-    if positive_min > positive_max:
-        raise HTTPException(422, "角色数量区间无效：正向案例最低数量不能高于最高数量")
-    if contrast_min > contrast_max:
-        raise HTTPException(422, "角色数量区间无效：对照案例最低数量不能高于最高数量")
-    if edit_pair_min > edit_pair_max:
-        raise HTTPException(422, "角色数量区间无效：修改对最低数量不能高于最高数量")
+    _case_role_count_ranges(positive_min, positive_max,
+                            contrast_min, contrast_max,
+                            edit_pair_min, edit_pair_max)
 
     with get_db_session() as db:
         account_owned(db, account_id, uid)
@@ -1048,6 +1058,226 @@ def preview_account_strategy(
             # inside the server.
             raise HTTPException(500, "策略预览失败，请稍后重试") from None
     return preview
+
+
+class StrategyConfirmationRequest(Input):
+    """The explicit confirmation of one strategy package.
+
+    The body carries the fingerprint of the confirmed package and the very
+    inputs of that package, so the server can recompute the fingerprint and
+    compare it with the one the client sends. A confirmation flag is not
+    part of the model: the model forbids extra fields, so a browser sent
+    "confirmed": true is refused with 422 and never reaches the service.
+    """
+    fingerprint: str = Field(min_length=16, max_length=128)
+    draft_session_id: Optional[int] = Field(None, gt=0)
+    policy_snapshot_id: Optional[int] = Field(None, gt=0)
+    reference_time: Optional[datetime] = None
+    role_policy: str = Field(min_length=1, max_length=2000)
+    objective_mapping: Optional[str] = Field(None, max_length=2000)
+    max_chars: int = Field(4000, ge=1, le=feedback_learning.MAX_CASE_CONTEXT_CHARS)
+    publication_limit: int = Field(20, ge=1, le=feedback_learning.MAX_PUBLICATION_LIMIT)
+    edit_pair_limit: int = Field(10, ge=1, le=feedback_learning.MAX_EDIT_PAIR_LIMIT)
+    retrieval_limit: int = Field(10, ge=1, le=feedback_learning.MAX_RETRIEVAL_LIMIT)
+    positive_min: int = Field(1, ge=1, le=5)
+    positive_max: int = Field(3, ge=1, le=5)
+    contrast_min: int = Field(1, ge=0, le=5)
+    contrast_max: int = Field(2, ge=0, le=5)
+    edit_pair_min: int = Field(1, ge=0, le=5)
+    edit_pair_max: int = Field(2, ge=0, le=5)
+    target_text: Optional[str] = Field(None, max_length=2000)
+    objective: Optional[str] = Field(None, max_length=500)
+    experiment_hypothesis: Optional[str] = Field(None, max_length=1000)
+    hard_constraints: Optional[str] = Field(None, max_length=2000)
+
+
+def _strategy_confirmation_inputs(body: StrategyConfirmationRequest) -> dict:
+    """The parsed strategy inputs of one confirmation request.
+
+    The parsed values are the ones the fingerprint is computed from, so the
+    confirmation always describes the same strategy the preview showed.
+    """
+    return {
+        'role_policy': _case_role_policy(body.role_policy),
+        'objective_mapping': _case_objective_mapping(body.objective_mapping),
+        'hard_constraints': _case_hard_constraints(body.hard_constraints),
+        'positive_min': body.positive_min,
+        'positive_max': body.positive_max,
+        'contrast_min': body.contrast_min,
+        'contrast_max': body.contrast_max,
+        'edit_pair_min': body.edit_pair_min,
+        'edit_pair_max': body.edit_pair_max,
+        'max_chars': body.max_chars,
+        'publication_limit': body.publication_limit,
+        'edit_pair_limit': body.edit_pair_limit,
+        'retrieval_limit': body.retrieval_limit,
+    }
+
+
+def _strategy_confirmation_payload(record: dict) -> dict:
+    """The public shape of one confirmation record.
+
+    The record names the binding of the caller (the policy snapshot, the
+    draft session) and the digest of the confirmed strategy. It never
+    carries the user id, the internals of the service or a secret.
+    """
+    def moment(value):
+        return value.isoformat() if isinstance(value, datetime) else value
+
+    return {
+        'id': record.get('id'),
+        'policy_snapshot_id': record.get('policy_snapshot_id'),
+        'draft_session_id': record.get('draft_session_id'),
+        'fingerprint': record.get('fingerprint'),
+        'confirmed_at': moment(record.get('confirmed_at')),
+        'expires_at': moment(record.get('expires_at')),
+        'schema_version': feedback_learning.STRATEGY_CONFIRMATION_SCHEMA_VERSION,
+    }
+
+
+@creator_router.post("/accounts/{account_id}/strategy-confirmation")
+def confirm_account_strategy(account_id: int, body: StrategyConfirmationRequest,
+                             uid: int = Depends(current_user)):
+    """Record the explicit confirmation of one strategy package.
+
+    The confirmation is a server side fact: the body carries the fingerprint
+    of the confirmed package and the inputs of that package, and the server
+    recomputes the fingerprint and compares it. A "confirmed": true flag is
+    not part of the body model and is refused with 422.
+
+    The record binds the confirmation to the caller, the account, the draft
+    session (when there is one) and the active policy snapshot. Repeating the
+    same confirmation returns the same record: the write is idempotent.
+
+    The endpoint calls no model, it calls no Node agent and it writes no
+    generation context: the generation context of T10.6.2 belongs to the
+    generation itself.
+    """
+    _case_role_count_ranges(body.positive_min, body.positive_max,
+                            body.contrast_min, body.contrast_max,
+                            body.edit_pair_min, body.edit_pair_max)
+    inputs = _strategy_confirmation_inputs(body)
+    with get_db_session() as db:
+        account_owned(db, account_id, uid)
+        if body.draft_session_id is not None and not feedback_learning.draft_session_owned(
+                db, user_id=uid, account_id=account_id,
+                draft_session_id=body.draft_session_id):
+            raise HTTPException(404, "文案会话不存在")
+        # The reference moment is the moment of the confirmed read: the
+        # client sends back the decision moment of its preview.
+        cutoff = utc_time(body.reference_time, "参考时刻") if body.reference_time is not None else None
+        try:
+            target = (body.target_text or '').strip() or None
+            if target is None:
+                target = feedback_learning.account_goal_target_text(
+                    db, user_id=uid, account_id=account_id)
+            record = feedback_learning.confirm_strategy_package(
+                db, user_id=uid, account_id=account_id,
+                fingerprint=body.fingerprint,
+                draft_session_id=body.draft_session_id,
+                policy_snapshot_id=body.policy_snapshot_id,
+                target_text=target,
+                objective=body.objective,
+                experiment_hypothesis=body.experiment_hypothesis,
+                reference_time=cutoff,
+                **inputs)
+        except feedback_learning.StrategyConfirmationError as error:
+            # The fixed code and the fixed message of the failure: the
+            # expected fingerprint, snapshot or session never leaves here.
+            raise HTTPException(409, {'code': error.code,
+                                      'message': error.message}) from None
+        except ValueError as error:
+            raise HTTPException(422, _case_retrieval_error_detail(error)) from None
+        except Exception:
+            # A database error or any other internal failure answers with a
+            # fixed message: the SQL text, the stack and the credentials stay
+            # inside the server.
+            raise HTTPException(500, "策略确认失败，请稍后重试") from None
+    return {
+        'confirmed': True,
+        'confirmation': _strategy_confirmation_payload(record),
+        'message': '策略已确认，可以开始生成。',
+        'schema_version': feedback_learning.STRATEGY_CONFIRMATION_SCHEMA_VERSION,
+    }
+
+
+@creator_router.post("/accounts/{account_id}/strategy-confirmation/verify")
+def verify_account_strategy_confirmation(account_id: int,
+                                         body: StrategyConfirmationRequest,
+                                         uid: int = Depends(current_user)):
+    """The confirmation state of one strategy package.
+
+    The endpoint answers whether the caller confirmed exactly this strategy:
+    it looks the confirmation up in the server side table and compares the
+    fingerprint of the record with the fingerprint the server recomputes
+    from the request inputs. It never trusts a browser flag and it never
+    writes anything.
+
+    The answer is a state, not an error: a missing, a stale and an expired
+    confirmation are all 200 with confirmed false and the fixed code of the
+    failure.
+    """
+    _case_role_count_ranges(body.positive_min, body.positive_max,
+                            body.contrast_min, body.contrast_max,
+                            body.edit_pair_min, body.edit_pair_max)
+    inputs = _strategy_confirmation_inputs(body)
+    with get_db_session() as db:
+        account_owned(db, account_id, uid)
+        if body.draft_session_id is not None and not feedback_learning.draft_session_owned(
+                db, user_id=uid, account_id=account_id,
+                draft_session_id=body.draft_session_id):
+            raise HTTPException(404, "文案会话不存在")
+        cutoff = utc_time(body.reference_time, "参考时刻") if body.reference_time is not None else None
+        try:
+            target = (body.target_text or '').strip() or None
+            if target is None:
+                target = feedback_learning.account_goal_target_text(
+                    db, user_id=uid, account_id=account_id)
+            expected = feedback_learning.strategy_package_fingerprint(
+                target_text=target,
+                objective=body.objective,
+                experiment_hypothesis=body.experiment_hypothesis,
+                reference_time=cutoff,
+                **inputs)
+            if body.fingerprint.strip() != expected:
+                state = {
+                    'confirmed': False,
+                    'code': 'strategy_fingerprint_mismatch',
+                    'message': feedback_learning.STRATEGY_CONFIRMATION_ERRORS[
+                        'strategy_fingerprint_mismatch'],
+                    'confirmation': None}
+            else:
+                snapshot = feedback_learning.get_active_policy_snapshot(
+                    db, user_id=uid, account_id=account_id)
+                snapshot_id = body.policy_snapshot_id
+                if snapshot_id is None and snapshot is not None:
+                    snapshot_id = snapshot['id']
+                if snapshot_id is None:
+                    state = {
+                        'confirmed': False,
+                        'code': 'strategy_confirmation_unavailable',
+                        'message': feedback_learning.STRATEGY_CONFIRMATION_ERRORS[
+                            'strategy_confirmation_unavailable'],
+                        'confirmation': None}
+                else:
+                    state = feedback_learning.strategy_confirmation_state(
+                        db, user_id=uid, account_id=account_id,
+                        fingerprint=expected,
+                        policy_snapshot_id=snapshot_id,
+                        draft_session_id=body.draft_session_id)
+        except ValueError as error:
+            raise HTTPException(422, _case_retrieval_error_detail(error)) from None
+        except Exception:
+            raise HTTPException(500, "策略确认校验失败，请稍后重试") from None
+    confirmation = state.get('confirmation')
+    return {
+        'confirmed': bool(state.get('confirmed')),
+        'code': state.get('code'),
+        'message': state.get('message'),
+        'confirmation': (_strategy_confirmation_payload(confirmation)
+                         if confirmation else None),
+        'schema_version': feedback_learning.STRATEGY_CONFIRMATION_SCHEMA_VERSION,
+    }
 
 
 @creator_router.post("/publications")
