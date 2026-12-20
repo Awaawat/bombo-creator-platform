@@ -22,6 +22,38 @@ export interface TopicRunResult {
   baseline: { hours: 72; metric: "views" | "followers_gained" | "leads" | "revenue"; count: number; median: number | null };
   reference_status: "unsupported" | "empty" | "available"; limitations: string[]; topics: TopicCard[];
 }
+/** Bounded case reference inside a StrategyPackage: the case id plus short text only, never the full body. */
+export interface StrategyCaseRef {
+  role: "positive" | "contrast" | "edit";
+  case_id: string;
+  case_type: string | null;
+  preference_provenance: string | null;
+  maturity_status: string | null;
+  case_score: number | null;
+  /** Publication / contrast cases carry the current copy; edit cases carry both copies, each bounded. */
+  title?: string | null;
+  summary?: string | null;
+  original_title?: string | null;
+  original_summary?: string | null;
+  edited_title?: string | null;
+  edited_summary?: string | null;
+}
+/** Read-only strategy package built by the Python service; the Node consumer must fail on any key outside this set. */
+export interface StrategyPackage {
+  objective: string | null;
+  policy_snapshot_id: number | null;
+  weights: Record<string, number> | null;
+  market_regime: string | null;
+  limitations: Array<{ code: string; message?: string; [k: string]: unknown }>;
+  positive_cases: StrategyCaseRef[];
+  contrast_cases: StrategyCaseRef[];
+  edit_cases: StrategyCaseRef[];
+  experiment_hypothesis: string | null;
+  hard_constraints: string[] | null;
+  decision_at: string;   // ISO-8601; identical to observation_watermark
+  observation_watermark: string;
+  schema_version: string; // e.g. "strategy-package-1"
+}
 export interface CopywritingTurnOptions {
   idea: string; userText: string; conversation: Array<{ role: "user" | "assistant"; text: string }>;
   skill: { name: string; instruction: string } | null; accountStrategy: Record<string, unknown>;

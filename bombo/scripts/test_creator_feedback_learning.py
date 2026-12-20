@@ -4899,6 +4899,259 @@ def _case_goal_db(**overrides):
     return _CaseRetrievalAPIDB(**fixtures)
 
 
+# --- T10.6.1 read-only strategy package schema --------------------------------
+
+
+class _StrategyPackageDB(_CaseRetrievalAPIDB):
+    """Fake session for the strategy package build.
+
+    It adds the active policy snapshot read of the build on top of the
+    retrieval API fake: the build must read the snapshot and the case package
+    only, and must never write.
+    """
+
+    def __init__(self, *, snapshot=None, **kwargs):
+        super().__init__(**kwargs)
+        self.snapshot = snapshot
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        if 'FROM creator_policy_snapshots' in sql:
+            self.statements.append((sql, dict(params)))
+            rows = []
+            if self.snapshot is not None and self.snapshot['user_id'] == params['uid'] \
+                    and self.snapshot['account_id'] == params['aid'] \
+                    and self.snapshot.get('status') == 'active':
+                rows = [self.snapshot]
+            return _FakeResult(rows)
+        return super().execute(statement, params)
+
+
+def _package_snapshot(**overrides):
+    snapshot = {
+        'id': 901, 'user_id': 11, 'account_id': 21,
+        'objective': '涨粉',
+        'weights_json': {'reach': 0.5, 'followers': 0.3, 'engagement': 0.2},
+        'market_regime': 'steady',
+        'status': 'active',
+        'created_at': datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+    snapshot.update(overrides)
+    return snapshot
+
+
+def _package_db(**overrides):
+    """One account with an active snapshot and cases that reach the roles."""
+    fixtures = {
+        'publications': [
+            _candidate_publication(7, title='高表现发布',
+                                   published_at=datetime(2026, 1, 20, tzinfo=timezone.utc)),
+            _candidate_publication(8, title='待修改发布',
+                                   published_at=datetime(2026, 1, 10, tzinfo=timezone.utc)),
+        ],
+        'sessions': [{'session_id': 5, 'user_id': 11, 'account_id': 21}],
+        'sources': [_candidate_source(8, session_id=5, version_id=42)],
+        'versions': [
+            _candidate_version(40, session_id=5, source='agent_original',
+                               title='Agent 原稿标题', body='Agent 原稿正文', hashtags=[]),
+            _candidate_version(42, session_id=5, source='user', title='用户定稿标题',
+                               body='用户定稿正文', parent_version_id=40),
+        ],
+        'scores': [
+            _candidate_score(51, publication_id=7, metric_name='views',
+                             normalized_score=0.9, confidence=0.8,
+                             maturity_status='mature'),
+            _candidate_score(52, publication_id=8, metric_name='views',
+                             normalized_score=0.2, confidence=0.2,
+                             maturity_status='mature'),
+        ],
+        'snapshot': _package_snapshot(),
+    }
+    fixtures.update(overrides)
+    return _StrategyPackageDB(**fixtures)
+
+
+def test_strategy_package_schema_version_and_fields_are_fixed():
+    from src.services.creator_feedback_learning import (
+        STRATEGY_PACKAGE_SCHEMA_VERSION, STRATEGY_PACKAGE_FIELDS,
+        build_strategy_package)
+    assert STRATEGY_PACKAGE_SCHEMA_VERSION == 'strategy-package-1'
+    assert list(STRATEGY_PACKAGE_FIELDS) == [
+        'objective', 'policy_snapshot_id', 'weights', 'market_regime',
+        'limitations', 'positive_cases', 'contrast_cases', 'edit_cases',
+        'experiment_hypothesis', 'hard_constraints', 'decision_at',
+        'observation_watermark', 'schema_version']
+    package = build_strategy_package(
+        _package_db(), user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy(),
+        objective='本周涨粉', experiment_hypothesis='标题带数字表现更好')
+    assert set(package) == set(STRATEGY_PACKAGE_FIELDS)
+    assert package['schema_version'] == STRATEGY_PACKAGE_SCHEMA_VERSION
+
+
+def test_strategy_package_carries_the_snapshot_weights_and_regime_by_id_only():
+    from src.services.creator_feedback_learning import build_strategy_package
+    package = build_strategy_package(
+        _package_db(), user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    assert package['policy_snapshot_id'] == 901
+    assert package['weights'] == {'reach': 0.5, 'followers': 0.3, 'engagement': 0.2}
+    assert package['market_regime'] == 'steady'
+    # The full snapshot row (objective JSON, source IDs) stays inside the
+    # service; only the allowlisted fields of the reference leave it.
+    dumped = json.dumps(package, ensure_ascii=False)
+    assert 'source_score_ids' not in dumped
+    assert 'experiences_json' not in dumped
+
+
+def test_strategy_package_keeps_case_references_id_and_truncated_text_only():
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db()
+    # The versions carry the long texts of the linked copies, longer than the caps.
+    db.versions[0]['title'] = 'Agent 原稿标题' * 100
+    db.versions[0]['body'] = 'Agent 原稿正文' * 300
+    db.versions[1]['title'] = '用户定稿标题' * 100
+    db.versions[1]['body'] = '用户定稿正文' * 300
+    db.publications[0]['publication_title'] = '高表现发布标题' * 100
+    package = build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    assert package['positive_cases']
+    positive = package['positive_cases'][0]
+    assert positive['case_id'] == 'publication:7'
+    assert positive['role'] == 'positive'
+    # The publication case is not linked to a version: its title is the
+    # stored publication title, and the bounded reference caps it.
+    assert len(positive['title']) <= 200
+    assert positive['summary'] is None
+    edit = package['edit_cases'][0]
+    assert edit['role'] == 'edit'
+    assert set(edit) == {'role', 'case_id', 'case_type', 'preference_provenance',
+                         'maturity_status', 'case_score', 'original_title',
+                         'original_summary', 'edited_title', 'edited_summary'}
+    assert len(edit['original_title']) <= 200
+    assert len(edit['original_summary']) <= 400
+    assert len(edit['edited_title']) <= 200
+    assert len(edit['edited_summary']) <= 400
+    # The full long texts never leave the package.
+    dumped = json.dumps(package, ensure_ascii=False)
+    assert ('Agent 原稿标题' * 100) not in dumped
+    assert ('用户定稿正文' * 300) not in dumped
+    assert ('高表现发布标题' * 100) not in dumped
+
+
+def test_strategy_package_keeps_decision_at_and_watermark_on_one_read():
+    """Both timestamps come from the same reference_time; they must be equal
+    and must not call a separate now per field."""
+    from src.services.creator_feedback_learning import build_strategy_package
+    reference = datetime(2026, 2, 1, 8, 0, 0, tzinfo=timezone.utc)
+    package = build_strategy_package(
+        _package_db(), user_id=11, account_id=21,
+        reference_time=reference, role_policy=_role_policy())
+    assert package['decision_at'] == reference.isoformat()
+    assert package['observation_watermark'] == reference.isoformat()
+    assert package['decision_at'] == package['observation_watermark']
+
+
+def test_strategy_package_reports_a_missing_snapshot_instead_of_filling():
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db(snapshot=None)
+    package = build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    assert package['policy_snapshot_id'] is None
+    assert package['weights'] is None
+    assert package['market_regime'] is None
+    codes = {item['code'] for item in package['limitations']}
+    assert 'no_active_policy_snapshot' in codes
+
+
+def test_strategy_package_never_leaks_credentials_from_user_text():
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db()
+    package = build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy(),
+        experiment_hypothesis='标题带数字表现更好',
+        hard_constraints=['不用敏感词',
+                          'api_key=sk_live_abcdef1234567890'])
+    assert package['hard_constraints'] == ['不用敏感词']
+    assert package['experiment_hypothesis'] == '标题带数字表现更好'
+    dumped = json.dumps(package, ensure_ascii=False)
+    assert 'sk_live_abcdef1234567890' not in dumped
+    assert 'Bearer' not in dumped
+    codes = {item['code'] for item in package['limitations']}
+    assert 'sensitive_hard_constraints_dropped' in codes
+
+
+def test_strategy_package_drops_a_sensitive_objective_to_none():
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db()
+    package = build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy(),
+        objective='secret=abcdef123456')
+    assert package['objective'] is None
+    codes = {item['code'] for item in package['limitations']}
+    assert 'sensitive_text_dropped' in codes
+
+
+def test_strategy_package_is_read_only():
+    """The build issues only reads: the SELECTs of the account reads reach the
+    session, and no write statement does."""
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db()
+    build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    statements = [sql for sql, _ in db.statements]
+    select_statements = [sql for sql in statements if 'SELECT' in sql.upper()]
+    assert select_statements
+    writes = [sql for sql in statements
+              if sql.strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE',
+                                                  'TRUNCATE', 'CREATE', 'ALTER', 'DROP'))]
+    assert writes == []
+    for sql in statements:
+        assert 'INSERT INTO' not in sql.upper() or 'SELECT' in sql.upper()
+
+
+def test_strategy_package_rejects_unknown_caller_keywords():
+    """The build exposes exactly its declared parameters; an unknown extra
+    keyword must fail instead of being silently ignored."""
+    import inspect
+    from src.services.creator_feedback_learning import build_strategy_package
+    parameters = set(inspect.signature(build_strategy_package).parameters)
+    with pytest.raises(TypeError):
+        build_strategy_package(
+            _package_db(), user_id=11, account_id=21,
+            reference_time=_retrieval_reference_time(), role_policy=_role_policy(),
+            invented_key='should fail')
+    assert 'invented_key' not in parameters
+
+
+def test_strategy_package_keeps_missing_case_text_as_none():
+    """A positive case without body text keeps the None summary reference; the
+    missing content is never filled with a placeholder."""
+    from src.services.creator_feedback_learning import build_strategy_package
+    db = _package_db()
+    # A publication case with no body text: the reference summary stays None.
+    db = _package_db(
+        publications=[_candidate_publication(7, title='高表现发布')],
+        sessions=[], sources=[], versions=[],
+        scores=[_candidate_score(51, publication_id=7)],
+        snapshot=_package_snapshot(),
+    )
+    package = build_strategy_package(
+        db, user_id=11, account_id=21,
+        reference_time=_retrieval_reference_time(), role_policy=_role_policy())
+    positive = package['positive_cases'][0]
+    assert positive['summary'] is None
+    # The edit role has no case at all in this fixture; the empty list stays
+    # an empty list, not a placeholder.
+    assert package['edit_cases'] == []
+
+
+
 def test_case_retrieval_api_reaches_contrast_cases_with_the_account_goal(monkeypatch):
     """The account's own goal is the target of the comparison, so the contrast
     role is reachable without any extra parameter."""

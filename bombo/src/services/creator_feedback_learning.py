@@ -2707,3 +2707,275 @@ def retrieve_account_case_package(db, *, user_id: int, account_id: int,
         'ranking_version': pool['ranking_version'],
         'reference_time': pool['reference_time'],
     }
+
+
+# T10.6.1 read-only strategy package schema
+
+# The version label of the strategy package schema. A context table (T10.6.2)
+# records this label so the package of a generation run stays traceable to
+# the exact field set that produced it.
+STRATEGY_PACKAGE_SCHEMA_VERSION = 'strategy-package-1'
+
+# The exact field set of one read-only strategy package. The build function
+# only ever returns these keys, and a Node consumer must fail on a payload
+# that does not carry them all; it must not accept a key outside this set.
+STRATEGY_PACKAGE_FIELDS = (
+    'objective',
+    'policy_snapshot_id',
+    'weights',
+    'market_regime',
+    'limitations',
+    'positive_cases',
+    'contrast_cases',
+    'edit_cases',
+    'experiment_hypothesis',
+    'hard_constraints',
+    'decision_at',
+    'observation_watermark',
+    'schema_version',
+)
+
+# A case is referenced by its ID plus bounded text only: the full body of a
+# publication and the internal user / account IDs stay inside the service.
+STRATEGY_PACKAGE_CASE_TITLE_MAX = 200
+STRATEGY_PACKAGE_CASE_SUMMARY_MAX = 400
+
+# Free text of the strategy package is screened before it leaves the
+# service: a user written constraint or hypothesis that carries a credential
+# shape is dropped with a limitation entry instead of being forwarded.
+_SENSITIVE_CREDENTIAL_PATTERNS = (
+    re.compile(r'Bearer\s+[A-Za-z0-9\-._~+/]+', re.IGNORECASE),
+    re.compile(r'(api[_-]?key|apikey|secret|password|passwd|credential)\s*[:=]', re.IGNORECASE),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'),
+    re.compile(r'\b(sk|ak|rk|pk)_(live|test)_[A-Za-z0-9]{16,}\b'),
+)
+
+
+def _strategy_package_truncate_text(value, limit: int) -> str | None:
+    """The bounded form of one case text; a missing value stays None.
+
+    The truncation is a hard length cap of the reference: the case ID is the
+    pointer to the full text, and the cap keeps one package a bounded read.
+    """
+    if not isinstance(value, str):
+        return None
+    return value[:limit]
+
+
+def _strategy_package_check_sensitive(value) -> bool:
+    """True when one piece of strategy text carries a credential shape.
+
+    Only fixed, high-signal patterns are treated as secrets; ordinary words
+    such as a plain key in a constraint sentence must not trigger a drop, so
+    the check requires the key to be attached to an assignment or a known
+    token shape.
+    """
+    if not isinstance(value, str):
+        return False
+    return any(pattern.search(value) for pattern in _SENSITIVE_CREDENTIAL_PATTERNS)
+
+
+def _strategy_package_safe_text(value, *, field_name: str, limitations: list) -> str | None:
+    """Pass one free text field through the credential screen; a hit is
+    dropped to None and the drop is reported as a limitation entry."""
+    if not isinstance(value, str):
+        return value if value is None else None
+    text = value
+    if _strategy_package_check_sensitive(text):
+        limitations.append({
+            'code': 'sensitive_text_dropped',
+            'field': field_name,
+            'message': f'{field_name} 含疑似凭据或密钥类文本，已置空。'})
+        return None
+    return text
+
+
+def _strategy_package_case(case: dict, role: str) -> dict:
+    """The allowlisted reference of one role case.
+
+    Only the case ID, the case type and the role, the provenance, the
+    maturity, the ranking evidence and the bounded text leave the service. A
+    publication case carries its title and a summary; an edit case carries
+    the original and the edited copy, each bounded. A missing text stays
+    None and is never filled with a placeholder.
+
+    The case dict is the role payload produced by select_case_roles, whose
+    text fields live under the ``content`` key: publication/contrast cases
+    carry ``content.title`` / ``content.body``; edit cases carry
+    ``content.original.title`` / ``content.original.body`` (the agent copy) and
+    ``content.edited.title`` / ``content.edited.body`` (the user copy).
+    """
+    content = case.get('content') if isinstance(case.get('content'), dict) else {}
+    reference = {
+        'role': role,
+        'case_id': case.get('case_id'),
+        'case_type': case.get('case_type'),
+        'preference_provenance': case.get('preference_provenance'),
+        'maturity_status': case.get('maturity_status'),
+        'case_score': case.get('case_score'),
+    }
+    if role == 'edit':
+        original = content.get('original') if isinstance(content.get('original'), dict) else {}
+        edited = content.get('edited') if isinstance(content.get('edited'), dict) else {}
+        reference['original_title'] = _strategy_package_truncate_text(
+            original.get('title'), STRATEGY_PACKAGE_CASE_TITLE_MAX)
+        reference['original_summary'] = _strategy_package_truncate_text(
+            original.get('body'), STRATEGY_PACKAGE_CASE_SUMMARY_MAX)
+        reference['edited_title'] = _strategy_package_truncate_text(
+            edited.get('title'), STRATEGY_PACKAGE_CASE_TITLE_MAX)
+        reference['edited_summary'] = _strategy_package_truncate_text(
+            edited.get('body'), STRATEGY_PACKAGE_CASE_SUMMARY_MAX)
+    else:
+        reference['title'] = _strategy_package_truncate_text(
+            content.get('title'), STRATEGY_PACKAGE_CASE_TITLE_MAX)
+        reference['summary'] = _strategy_package_truncate_text(
+            content.get('body'), STRATEGY_PACKAGE_CASE_SUMMARY_MAX)
+    return reference
+
+
+def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
+                           role_policy: dict,
+                           positive_min: int = 1, positive_max: int = 3,
+                           contrast_min: int = 1, contrast_max: int = 2,
+                           edit_pair_min: int = 1, edit_pair_max: int = 2,
+                           max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                           semantic_similarity=None,
+                           target_text: str | None = None,
+                           objective: str | None = None,
+                           experiment_hypothesis: str | None = None,
+                           hard_constraints: list | None = None,
+                           objective_mapping=None,
+                           publication_limit: int = 20,
+                           edit_pair_limit: int = 10) -> dict:
+    """Build the read-only strategy package of one generation decision.
+
+    The package is the fixed field set of STRATEGY_PACKAGE_FIELDS: the
+    objective, the ID of the active policy snapshot without its full content,
+    the snapshot weights, the market regime, the role cases referenced by ID
+    and bounded text only, the experiment hypothesis, the hard constraints,
+    the decision moment and the observation watermark derived from the very
+    same reference_time, and the schema version label.
+
+    The build is read-only and deterministic: it reads the active policy
+    snapshot and the role case package and composes the fields; it writes
+    nothing. Missing values keep None or an empty list and are explained in
+    the limitations instead of being filled with a current time or a zero.
+
+    Only the fixed fields of the schema exist in the result; the caller can
+    never add an arbitrary key, and a consumer must fail on a payload that
+    carries a key outside STRATEGY_PACKAGE_FIELDS.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    cutoff = _case_cutoff(reference_time)
+    limitations: list[dict] = []
+
+    # The decision moment and the observation watermark are one read: both
+    # derive from the same reference_time cutoff, so they can never diverge
+    # across a wall clock call.
+    decision_at = cutoff.isoformat()
+    observation_watermark = cutoff.isoformat()
+
+    snapshot = get_active_policy_snapshot(db, user_id=user_id, account_id=account_id)
+    if snapshot is None:
+        policy_snapshot_id = None
+        weights = None
+        market_regime = None
+        limitations.append({
+            'code': 'no_active_policy_snapshot',
+            'message': '账号没有可用的激活策略快照，policy_snapshot_id / weights / market_regime 保持缺失。'})
+    else:
+        policy_snapshot_id = snapshot['id']
+        raw_weights = snapshot.get('weights_json')
+        weights = dict(raw_weights) if isinstance(raw_weights, dict) else None
+        if weights is None:
+            limitations.append({
+                'code': 'missing_snapshot_weights',
+                'message': '激活策略快照缺少 weights_json，weights 保持缺失。'})
+        market_regime = snapshot.get('market_regime')
+        if market_regime is None:
+            limitations.append({
+                'code': 'missing_market_regime',
+                'message': '激活策略快照没有 market_regime，保持缺失。'})
+
+    # The role case package: the same read-only retrieval and selection as
+    # the authenticated entry; here it only feeds the case references.
+    package = retrieve_account_case_package(
+        db, user_id=user_id, account_id=account_id,
+        reference_time=cutoff,
+        semantic_similarity=semantic_similarity,
+        target_text=target_text,
+        objective_mapping=objective_mapping,
+        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
+        role_policy=role_policy, max_chars=max_chars,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max)
+
+    positive_cases = [_strategy_package_case(case, 'positive')
+                      for case in package['positive_cases']]
+    contrast_cases = [_strategy_package_case(case, 'contrast')
+                      for case in package['contrast_cases']]
+    edit_cases = [_strategy_package_case(case, 'edit')
+                  for case in package['edit_pairs']]
+    if not positive_cases:
+        limitations.append({
+            'code': 'no_positive_cases',
+            'message': '本次检索没有可用的正向案例。'})
+    if not contrast_cases:
+        limitations.append({
+            'code': 'no_contrast_cases',
+            'message': '本次检索没有可用的对照案例。'})
+    if not edit_cases:
+        limitations.append({
+            'code': 'no_edit_cases',
+            'message': '本次检索没有可用的用户修改对。'})
+
+    # The user written strategy text: constraints and hypothesis are screened
+    # against the credential shapes; a hit is dropped to None, never forwarded.
+    safe_hard_constraints: list | None
+    if hard_constraints is None:
+        safe_hard_constraints = None
+    else:
+        if not isinstance(hard_constraints, (list, tuple)):
+            raise ValueError('hard_constraints must be a list')
+        screened: list = []
+        dropped = 0
+        for item in hard_constraints:
+            if _strategy_package_check_sensitive(item):
+                dropped += 1
+                continue
+            screened.append(item)
+        safe_hard_constraints = screened
+        if dropped:
+            limitations.append({
+                'code': 'sensitive_hard_constraints_dropped',
+                'count': dropped,
+                'message': f'{dropped} 条硬约束含疑似凭据类文本，已被置空。'})
+
+    safe_objective = _strategy_package_safe_text(
+        objective, field_name='objective', limitations=limitations)
+    safe_hypothesis = _strategy_package_safe_text(
+        experiment_hypothesis, field_name='experiment_hypothesis', limitations=limitations)
+
+    # The limitations of the case package (missing components, insufficient
+    # samples, filtered future data) belong to the package limitations too.
+    for limitation in package['limitations']:
+        limitations.append(dict(limitation))
+
+    # The output whitelist: only the fixed schema fields exist in the result.
+    return {
+        'objective': safe_objective,
+        'policy_snapshot_id': policy_snapshot_id,
+        'weights': weights,
+        'market_regime': market_regime,
+        'limitations': limitations,
+        'positive_cases': positive_cases,
+        'contrast_cases': contrast_cases,
+        'edit_cases': edit_cases,
+        'experiment_hypothesis': safe_hypothesis,
+        'hard_constraints': safe_hard_constraints,
+        'decision_at': decision_at,
+        'observation_watermark': observation_watermark,
+        'schema_version': STRATEGY_PACKAGE_SCHEMA_VERSION,
+    }
