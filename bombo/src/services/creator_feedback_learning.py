@@ -2979,3 +2979,207 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
         'observation_watermark': observation_watermark,
         'schema_version': STRATEGY_PACKAGE_SCHEMA_VERSION,
     }
+
+
+# T10.6.2 append-only generation context persistence
+
+# The default context schema version of the generation context table. A row
+# records the inputs of one copy generation decision at one decision moment;
+# it is a snapshot of that moment and is never updated by later observation
+# revisions or policy changes.
+GENERATION_CONTEXT_SCHEMA_VERSION = 'generation-context-1'
+
+
+def _generation_context_id_list(name: str, value, *, allow_empty: bool = True):
+    """Validate one ID list of a generation context: a list of integers.
+
+    A None input becomes the empty list so a missing selection stays an
+    explicit empty list and is never conflated with a stored 0 or dropped
+    silently. A list is returned; an empty list is rejected when the caller
+    says the field is required.
+    """
+    if value is None:
+        if not allow_empty:
+            raise ValueError(f'{name} must not be empty')
+        return []
+    if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, int) or isinstance(item, bool)
+            for item in value):
+        raise ValueError(f'{name} must be a list of integer IDs')
+    items = list(value)
+    if not allow_empty and not items:
+        raise ValueError(f'{name} must not be empty')
+    return items
+
+
+def _generation_context_timestamp(name: str, value, *, required: bool = True):
+    """One timezone-aware timestamp of a generation context.
+
+    The decision_at and observation_watermark of a context are the two
+    timestamps of one decision read: they carry the moment the strategy
+    package was built (decision_at) and the observation watermark that bounded
+    the read (observation_watermark), so the replay of a generation input is
+    possible. A naive value is read as UTC; a value in the future of the
+    decision moment raises instead of being silently accepted, because a
+    context that already records observations that did not happen yet would
+    poison every replay. A missing timestamp is allowed only when the caller
+    marks the field optional.
+    """
+    if value is None:
+        if required:
+            raise ValueError(f'{name} is required')
+        return None
+    if getattr(value, 'tzinfo', None) is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _generation_context_owner(db, *, user_id: int, account_id: int) -> None:
+    """The caller owns the account the context belongs to."""
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    row = db.execute(text("""
+        SELECT id FROM creator_accounts
+        WHERE user_id=:uid AND id=:aid
+    """), {'uid': user_id, 'aid': account_id}).mappings().first()
+    if row is None:
+        raise ValueError('account ownership does not match user/account')
+
+
+def append_generation_context(db, *, user_id: int, account_id: int,
+                              draft_session_id: int | None = None,
+                              policy_snapshot_id: int | None = None,
+                              selected_case_ids: list[int] | None = None,
+                              selected_score_ids: list[int] | None = None,
+                              generation_model: str | None = None,
+                              generation_model_version: str | None = None,
+                              prompt_template_version: str | None = None,
+                              input_digest: str,
+                              decision_at, observation_watermark=None,
+                              strategy_package_schema_version: str = STRATEGY_PACKAGE_SCHEMA_VERSION,
+                              context_schema_version: str = GENERATION_CONTEXT_SCHEMA_VERSION) -> dict:
+    """Append one immutable generation context row; the caller owns the transaction.
+
+    The row is a snapshot of one generation decision: the selected case and
+    score IDs, the model and prompt template identifiers, the input digest
+    (never the full input text), the decision moment and the observation
+    watermark. Rows of creator_generation_contexts are append-only: this
+    service has no update or delete operation on them, and a later
+    observation revision or policy snapshot never touches a recorded row.
+
+    input_digest is a digest of the generation input (for example the
+    strategy package of T10.6.1): it must be a short, bounded string, so the
+    row stays a replay and de-duplication key, not a copy of the input text.
+    A digest that still looks like full text (longer than 4096 characters)
+    raises instead of being stored.
+
+    selected_case_ids / selected_score_ids that arrive as None are stored as
+    an explicit empty JSON list, never as NULL and never as 0; a context with
+    no selected cases is a real, readable record of "nothing was selected".
+    """
+    _generation_context_owner(db, user_id=user_id, account_id=account_id)
+    selected_case_ids = _generation_context_id_list(
+        'selected_case_ids', selected_case_ids)
+    selected_score_ids = _generation_context_id_list(
+        'selected_score_ids', selected_score_ids)
+    if input_digest is None:
+        raise ValueError('input_digest is required')
+    if not isinstance(input_digest, str) or not input_digest.strip():
+        raise ValueError('input_digest must be a non-empty string digest')
+    if len(input_digest) > 4096:
+        raise ValueError(
+            'input_digest must be a bounded digest, not the full input text')
+    decision_at = _generation_context_timestamp('decision_at', decision_at, required=True)
+    if observation_watermark is None:
+        # The watermark is the moment the observations of the decision were
+        # read up to; when the caller does not name it the read is bounded by
+        # the decision moment itself, keeping both timestamps one read.
+        observation_watermark = decision_at
+    observation_watermark = _generation_context_timestamp(
+        'observation_watermark', observation_watermark, required=True)
+    if observation_watermark > decision_at:
+        raise ValueError('observation_watermark must not be later than decision_at')
+    for name, value in (('strategy_package_schema_version', strategy_package_schema_version),
+                        ('context_schema_version', context_schema_version)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'{name} must be a non-empty string')
+    for name, value in (('draft_session_id', draft_session_id),
+                        ('policy_snapshot_id', policy_snapshot_id)):
+        if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool)):
+            raise ValueError(f'{name} must be an integer ID or None')
+    # The model and template identifiers are the labels of the generation
+    # that produced the context: a context recorded before a model label
+    # existed keeps None, so they are optional but, when present, must be a
+    # non-empty, bounded string.
+    for name, value in (('generation_model', generation_model),
+                        ('generation_model_version', generation_model_version),
+                        ('prompt_template_version', prompt_template_version)):
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'{name} must be a non-empty string or None')
+            if len(value) > 256:
+                raise ValueError(f'{name} must be a bounded identifier')
+    row = db.execute(text("""
+        INSERT INTO creator_generation_contexts(
+            user_id, account_id, draft_session_id, policy_snapshot_id,
+            selected_case_ids, selected_score_ids, generation_model,
+            generation_model_version, prompt_template_version, input_digest,
+            decision_at, observation_watermark, strategy_package_schema_version)
+        VALUES (:uid, :aid, :session, :snapshot, CAST(:case_ids AS jsonb),
+                CAST(:score_ids AS jsonb), :model, :model_version, :template_version,
+                :digest, :decision_at, :watermark, :package_version)
+        RETURNING *
+    """), {
+        'uid': user_id, 'aid': account_id,
+        'session': draft_session_id, 'snapshot': policy_snapshot_id,
+        'case_ids': json.dumps(selected_case_ids),
+        'score_ids': json.dumps(selected_score_ids),
+        'model': generation_model, 'model_version': generation_model_version,
+        'template_version': prompt_template_version,
+        'digest': input_digest,
+        'decision_at': decision_at, 'watermark': observation_watermark,
+        'package_version': strategy_package_schema_version,
+    }).mappings().one()
+    return dict(row)
+
+
+def list_generation_contexts(db, *, user_id: int, account_id: int,
+                              draft_session_id: int | None = None,
+                              limit: int | None = None) -> list[dict]:
+    """Read the owner's generation contexts ordered by the decision moment.
+
+    The read is bound to the caller's user_id and account_id, so a context of
+    another user or account can never appear. The rows are the historical
+    snapshots of generation decisions: they are returned ordered by
+    decision_at ascending and by the row id as a stable tie-break, so the
+    replay of a session's history is deterministic. An explicit empty list of
+    selected case or score IDs is returned as [] exactly as it was recorded; a
+    revision of a later observation never rewrites the recorded row.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError('limit must be a positive integer')
+    owner = db.execute(text("""
+        SELECT id FROM creator_accounts
+        WHERE user_id=:uid AND id=:aid
+    """), {'uid': user_id, 'aid': account_id}).mappings().first()
+    if owner is None:
+        raise ValueError('account ownership does not match user/account')
+    if draft_session_id is not None:
+        if not isinstance(draft_session_id, int) or isinstance(draft_session_id, bool):
+            raise ValueError('draft_session_id must be an integer ID')
+    parameters = {'uid': user_id, 'aid': account_id, 'session': draft_session_id}
+    session_predicate = 'AND draft_session_id IS NOT DISTINCT FROM :session' if draft_session_id is not None else ''
+    limit_clause = 'LIMIT :limit' if limit is not None else ''
+    if limit is not None:
+        parameters['limit'] = limit
+    rows = db.execute(text(f"""
+        SELECT * FROM creator_generation_contexts
+        WHERE user_id=:uid AND account_id=:aid {session_predicate}
+        ORDER BY decision_at ASC, id ASC
+        {limit_clause}
+    """), parameters).mappings().all()
+    return [dict(row) for row in rows]

@@ -5494,3 +5494,280 @@ def test_case_retrieval_api_reaches_the_contrast_cases_and_the_edit_pairs_togeth
     assert [case['case_id'] for case in payload['edit_pairs']]
     assert payload['evidence']['minimums_met'] is True
     assert sum(payload['evidence']['role_counts'].values()) == 3
+
+
+# --- T10.6.2 append-only generation context persistence ------------------------
+
+
+class _GenerationContextDB:
+    """Fake session of the append-only generation context table.
+
+    The fake mirrors the SQL semantics of the table: an INSERT appends one
+    immutable row, and a read applies the user/account predicates and the
+    decision_at ordering exactly as the SQL does. It has no update or delete
+    path at all: a recorded context can only be appended to, never changed,
+    so a later observation revision cannot rewrite an old row.
+    """
+
+    def __init__(self, *, accounts=None):
+        self.accounts = list(accounts if accounts is not None
+                             else [{'id': 21, 'user_id': 11},
+                                   {'id': 22, 'user_id': 11},
+                                   {'id': 31, 'user_id': 12}])
+        self.contexts: list[dict] = []
+        self.next_id = 1
+        self.statements = []
+
+    def _account_owned(self, params):
+        for row in self.accounts:
+            if row['id'] == params.get('aid') and row['user_id'] == params.get('uid'):
+                return row
+        return None
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        self.statements.append((sql, dict(params)))
+        if 'INSERT INTO creator_generation_contexts' in sql:
+            owner = self._account_owned(params)
+            if owner is None:
+                raise ValueError('account ownership does not match user/account')
+            row = {
+                'id': self.next_id,
+                'user_id': params['uid'], 'account_id': params['aid'],
+                'draft_session_id': params.get('session'),
+                'policy_snapshot_id': params.get('snapshot'),
+                'selected_case_ids': json.loads(params.get('case_ids') or '[]'),
+                'selected_score_ids': json.loads(params.get('score_ids') or '[]'),
+                'generation_model': params.get('model'),
+                'generation_model_version': params.get('model_version'),
+                'prompt_template_version': params.get('template_version'),
+                'input_digest': params.get('digest'),
+                'decision_at': params.get('decision_at'),
+                'observation_watermark': params.get('watermark'),
+                'strategy_package_schema_version': params.get('package_version'),
+                'created_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+            }
+            self.next_id += 1
+            self.contexts.append(row)
+            return _FakeResult([row])
+        if 'SELECT * FROM creator_generation_contexts' in sql:
+            rows = [row for row in self.contexts
+                    if row['user_id'] == params['uid'] and row['account_id'] == params['aid']]
+            if 'draft_session_id IS NOT DISTINCT FROM :session' in sql:
+                session = params.get('session')
+                rows = [row for row in rows
+                        if row['draft_session_id'] is not None
+                        if row['draft_session_id'] == session]
+            rows = sorted(rows, key=lambda row: (row['decision_at'], row['id']))
+            if 'LIMIT :limit' in sql:
+                rows = rows[:params['limit']]
+            return _FakeResult(rows)
+        if 'SELECT id FROM creator_accounts' in sql:
+            owner = self._account_owned(params)
+            return _FakeResult([owner] if owner is not None else [])
+        raise AssertionError(f'unexpected query: {sql}')
+
+
+def _generation_contexts_db(*, with_other_account=True):
+    accounts = [{'id': 21, 'user_id': 11}]
+    if with_other_account:
+        accounts.append({'id': 22, 'user_id': 11})
+    return _GenerationContextDB(accounts=accounts)
+
+
+def _append_context(db, *, user_id=11, account_id=21, decision_at,
+                    draft_session_id=5, policy_snapshot_id=901,
+                    selected_case_ids=None, selected_score_ids=None,
+                    input_digest='sha256:9f86d081884c7d65'):
+    from src.services.creator_feedback_learning import append_generation_context
+    return append_generation_context(
+        db, user_id=user_id, account_id=account_id,
+        draft_session_id=draft_session_id, policy_snapshot_id=policy_snapshot_id,
+        selected_case_ids=selected_case_ids, selected_score_ids=selected_score_ids,
+        generation_model='bombo-agnes', generation_model_version='3.0',
+        prompt_template_version='copywriting-v2',
+        input_digest=input_digest, decision_at=decision_at)
+
+
+def test_generation_context_append_and_read_back_by_session():
+    """A context appended for one draft session is read back for that session."""
+    db = _GenerationContextDB()
+    decision_at = datetime(2026, 1, 31, 10, 0, tzinfo=timezone.utc)
+    row = _append_context(db, decision_at=decision_at,
+                          selected_case_ids=[701, 702], selected_score_ids=[501])
+    assert row['draft_session_id'] == 5
+    assert row['policy_snapshot_id'] == 901
+    assert row['selected_case_ids'] == [701, 702]
+    assert row['selected_score_ids'] == [501]
+    assert row['input_digest'] == 'sha256:9f86d081884c7d65'
+    assert row['strategy_package_schema_version'] == 'strategy-package-1'
+    from src.services.creator_feedback_learning import list_generation_contexts
+    rows = list_generation_contexts(db, user_id=11, account_id=21, draft_session_id=5)
+    assert len(rows) == 1
+    assert rows[0] == row
+
+
+def test_generation_contexts_are_append_only_and_never_overwritten():
+    """Appending a second context keeps the first row byte for byte."""
+    db = _GenerationContextDB()
+    first = _append_context(
+        db, decision_at=datetime(2026, 1, 30, tzinfo=timezone.utc),
+        selected_case_ids=[701])
+    second = _append_context(
+        db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+        selected_case_ids=[702], input_digest='sha256:another')
+    assert first['id'] != second['id']
+    from src.services.creator_feedback_learning import list_generation_contexts
+    rows = list_generation_contexts(db, user_id=11, account_id=21)
+    assert len(rows) == 2
+    stored = {row['id']: dict(row) for row in db.contexts}
+    # The first row is still exactly what the first append returned: nothing
+    # the second append wrote touched it.
+    assert stored[first['id']]['selected_case_ids'] == [701]
+    assert stored[first['id']]['input_digest'] == 'sha256:9f86d081884c7d65'
+    assert rows[0]['id'] == first['id'] and rows[1]['id'] == second['id']
+
+
+def test_generation_context_list_is_ordered_by_decision_at_ascending():
+    db = _GenerationContextDB()
+    _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc))
+    _append_context(db, decision_at=datetime(2026, 1, 28, tzinfo=timezone.utc))
+    _append_context(db, decision_at=datetime(2026, 1, 30, tzinfo=timezone.utc))
+    from src.services.creator_feedback_learning import list_generation_contexts
+    rows = list_generation_contexts(db, user_id=11, account_id=21)
+    assert [row['decision_at'] for row in rows] == [
+        datetime(2026, 1, 28, tzinfo=timezone.utc),
+        datetime(2026, 1, 30, tzinfo=timezone.utc),
+        datetime(2026, 1, 31, tzinfo=timezone.utc)]
+
+
+def test_later_observation_revision_does_not_change_old_generation_contexts():
+    """A new observation recorded after the decision must not rewrite the
+    context snapshot: the context stores the recorded snapshot values, not
+    live references to the observation table."""
+    db = _GenerationContextDB()
+    decision_at = datetime(2026, 1, 31, tzinfo=timezone.utc)
+    context = _append_context(db, decision_at=decision_at,
+                              selected_case_ids=[701],
+                              input_digest='sha256:at-decision-time')
+    # A revision of the observations after the decision: a new row is appended
+    # to the observation world, while the recorded context keeps its values.
+    revised = _append_context(
+        db, decision_at=datetime(2026, 2, 2, tzinfo=timezone.utc),
+        selected_case_ids=[701, 703],
+        input_digest='sha256:after-revision')
+    from src.services.creator_feedback_learning import list_generation_contexts
+    rows = list_generation_contexts(db, user_id=11, account_id=21)
+    old = next(row for row in rows if row['id'] == context['id'])
+    assert old == dict(context)
+    assert old['selected_case_ids'] == [701]
+    assert old['input_digest'] == 'sha256:at-decision-time'
+    assert old['decision_at'] == decision_at
+    assert old['id'] != revised['id']
+    assert revised['selected_case_ids'] == [701, 703]
+    # No update or delete statement is ever issued on the context table: the
+    # append-only guarantee is structural, not conventional.
+    for sql, _ in db.statements:
+        upper = sql.upper().strip()
+        assert not upper.startswith(('UPDATE', 'DELETE', 'TRUNCATE'))
+
+
+def test_generation_context_read_is_bound_to_user_and_account():
+    db = _GenerationContextDB(accounts=[
+        {'id': 21, 'user_id': 11}, {'id': 22, 'user_id': 11},
+        {'id': 31, 'user_id': 12}])
+    context = _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc))
+    other = _append_context(
+        db, user_id=12, account_id=31,
+        decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc))
+    from src.services.creator_feedback_learning import list_generation_contexts
+    own_rows = list_generation_contexts(db, user_id=11, account_id=21)
+    assert [row['id'] for row in own_rows] == [context['id']]
+    # The same user's other account never leaks the other account's context.
+    same_user_other = list_generation_contexts(db, user_id=11, account_id=22)
+    assert same_user_other == []
+    # The other user's context of the same moment is not visible here.
+    assert other['id'] not in [row['id'] for row in own_rows]
+    with pytest.raises(ValueError, match='account ownership'):
+        _append_context(db, user_id=11, account_id=99,
+                        decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc))
+
+
+def test_generation_context_stores_a_digest_not_the_full_input_text():
+    db = _GenerationContextDB()
+    long_digest = 'x' * 5000
+    with pytest.raises(ValueError, match='input_digest'):
+        _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+                        input_digest=long_digest)
+    assert db.contexts == []
+    with pytest.raises(ValueError, match='input_digest'):
+        _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+                        input_digest=None)
+
+
+def test_generation_context_missing_id_lists_stay_explicit_empty_lists():
+    """A None selection is an explicit empty JSON list, never NULL and never 0."""
+    db = _GenerationContextDB()
+    row = _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+                          selected_case_ids=None, selected_score_ids=None)
+    assert row['selected_case_ids'] == []
+    assert row['selected_score_ids'] == []
+    from src.services.creator_feedback_learning import list_generation_contexts
+    listed = list_generation_contexts(db, user_id=11, account_id=21)
+    assert listed[0]['selected_case_ids'] == []
+    assert listed[0]['selected_score_ids'] == []
+    with pytest.raises(ValueError, match='selected_case_ids'):
+        _append_context(db, decision_at=datetime(2026, 1, 31, tzinfo=timezone.utc),
+                        selected_case_ids=[701, 'publication:7'])
+
+
+def test_generation_context_watermark_is_bounded_by_the_decision_moment():
+    db = _GenerationContextDB()
+    decision_at = datetime(2026, 1, 31, 10, 0, tzinfo=timezone.utc)
+    from src.services.creator_feedback_learning import append_generation_context
+    row = append_generation_context(
+        db, user_id=11, account_id=21, input_digest='sha256:abc',
+        decision_at=decision_at, observation_watermark=decision_at)
+    assert row['observation_watermark'] == decision_at
+    assert row['decision_at'] == decision_at
+    with pytest.raises(ValueError, match='observation_watermark'):
+        append_generation_context(
+            db, user_id=11, account_id=21, input_digest='sha256:abc',
+            decision_at=decision_at,
+            observation_watermark=decision_at + timedelta(hours=1))
+
+
+def test_generation_context_service_functions_are_append_and_list_only():
+    """The context service exposes append and list only: no update or delete
+    operation exists, so a recorded context cannot be rewritten or dropped."""
+    import inspect
+    import src.services.creator_feedback_learning as service
+    public_context_ops = [name for name in dir(service)
+                          if name.lower().startswith(('update_', 'delete_',
+                                                       'remove_', 'patch_'))
+                          and 'generation_context' in name]
+    assert public_context_ops == []
+    assert callable(service.append_generation_context)
+    assert callable(service.list_generation_contexts)
+    source = inspect.getsource(service.append_generation_context)
+    assert 'UPDATE creator_generation_contexts' not in source.upper()
+    assert 'DELETE FROM creator_generation_contexts' not in source.upper()
+
+
+def test_generation_context_migration_sql_is_idempotent_and_append_only():
+    """The migration of the context table can be applied repeatedly and
+    carries no update or delete path on the table itself."""
+    from pathlib import Path
+    migration = Path('scripts/migration_creator_feedback_learning.sql').read_text(encoding='utf-8')
+    assert 'CREATE TABLE IF NOT EXISTS creator_generation_contexts' in migration
+    assert 'CREATE INDEX IF NOT EXISTS idx_creator_generation_contexts_decision_at' in migration
+    for column in ('draft_session_id', 'policy_snapshot_id', 'selected_case_ids',
+                   'selected_score_ids', 'generation_model', 'generation_model_version',
+                   'prompt_template_version', 'input_digest', 'decision_at',
+                   'observation_watermark', 'strategy_package_schema_version',
+                   'created_at'):
+        assert column in migration, f'migration missing {column}'
+    table_body = migration.split('creator_generation_contexts (', 1)[1]
+    table_body = table_body.split(');', 1)[0]
+    assert 'UPDATE' not in table_body.upper()
+    assert 'DELETE FROM' not in table_body.upper()

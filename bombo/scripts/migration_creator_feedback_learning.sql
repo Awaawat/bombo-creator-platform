@@ -147,4 +147,35 @@ CREATE TRIGGER trg_creator_policy_snapshots_check_scores
     FOR EACH ROW
     EXECUTE FUNCTION creator_policy_snapshot_check_scores();
 
+-- T10.6.2: generation contexts. Each row records the inputs of one copy
+-- generation decision. Rows are append-only: the service never updates or
+-- deletes an existing row, and a later observation revision must not alter
+-- the recorded snapshot values. The table keeps the selected case / score ID
+-- lists, the model and prompt template identifiers, an input digest (never
+-- the full input text), the decision moment and the observation watermark.
+CREATE TABLE IF NOT EXISTS creator_generation_contexts (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    account_id BIGINT NOT NULL,
+    draft_session_id BIGINT,
+    policy_snapshot_id BIGINT,
+    selected_case_ids JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(selected_case_ids) = 'array'),
+    selected_score_ids JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(selected_score_ids) = 'array'),
+    generation_model TEXT,
+    generation_model_version TEXT,
+    prompt_template_version TEXT,
+    input_digest TEXT NOT NULL,
+    decision_at TIMESTAMPTZ NOT NULL,
+    observation_watermark TIMESTAMPTZ NOT NULL,
+    strategy_package_schema_version TEXT NOT NULL DEFAULT 'strategy-package-1',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, id),
+    FOREIGN KEY (user_id, account_id) REFERENCES creator_accounts(user_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, draft_session_id) REFERENCES creator_draft_sessions(user_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_creator_generation_contexts_decision_at
+    ON creator_generation_contexts(user_id, account_id, decision_at);
+CREATE INDEX IF NOT EXISTS idx_creator_generation_contexts_session
+    ON creator_generation_contexts(user_id, account_id, draft_session_id, decision_at);
+
 COMMIT;

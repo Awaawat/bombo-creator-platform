@@ -396,6 +396,35 @@ try {
   }
   console.log('T10.5 case retrieval tables (creator_content_scores, creator_policy_snapshots) exist after repeated migration OK');
 
+  // T10.6.2 regression: the append-only generation context table of one
+  // generation decision must exist after the repeated migration, with the
+  // decision-time read index that serves the deterministic replay order.
+  const contextTableExists = await db.query(
+    `SELECT COUNT(*)::int AS count FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_name = 'creator_generation_contexts'`);
+  if (contextTableExists.rows[0].count !== 1) {
+    throw new Error('creator_generation_contexts must exist after the repeated feedback learning migration');
+  }
+  const contextColumns = new Set((await db.query(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'creator_generation_contexts'`)).rows
+    .map(row => row.column_name));
+  for (const column of ['user_id', 'account_id', 'draft_session_id', 'policy_snapshot_id',
+    'selected_case_ids', 'selected_score_ids', 'generation_model', 'generation_model_version',
+    'prompt_template_version', 'input_digest', 'decision_at', 'observation_watermark',
+    'strategy_package_schema_version', 'created_at']) {
+    if (!contextColumns.has(column)) throw new Error(`creator_generation_contexts missing ${column}`);
+  }
+  const contextIndex = await db.query(`
+    SELECT COUNT(*)::int AS count FROM pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'creator_generation_contexts'
+      AND indexname = 'idx_creator_generation_contexts_decision_at'
+  `);
+  if (contextIndex.rows[0].count !== 1) {
+    throw new Error('idx_creator_generation_contexts_decision_at must exist');
+  }
+  console.log('T10.6.2 generation context table (creator_generation_contexts) exists after repeated migration OK');
+
   const caseRetrieval = await db.query(`
     SELECT c.case_role, c.case_id, c.case_score, c.case_text_chars, c.case_duplicate
     FROM (
