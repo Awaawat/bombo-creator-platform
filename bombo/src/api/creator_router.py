@@ -83,9 +83,48 @@ class WritingSessionCreateRequest(Input):
     source_topic_index: Optional[int] = Field(None, ge=0, le=2)
 
 
-class WritingTurnRequest(Input):
+class StrategyPackageFields(BaseModel):
+    """The strategy inputs one strategy package is described by.
+
+    The fingerprint of a strategy package is computed from exactly these
+    fields, so the preview, the confirmation and the generation share one
+    model: a client that confirmed a package sends the very same values
+    again when it generates with it, and the server can rebuild the package
+    and recompute the fingerprint from them.
+    """
+    reference_time: Optional[datetime] = None
+    role_policy: Optional[str] = Field(None, max_length=2000)
+    objective_mapping: Optional[str] = Field(None, max_length=2000)
+    max_chars: int = Field(4000, ge=1, le=feedback_learning.MAX_CASE_CONTEXT_CHARS)
+    publication_limit: int = Field(20, ge=1, le=feedback_learning.MAX_PUBLICATION_LIMIT)
+    edit_pair_limit: int = Field(10, ge=1, le=feedback_learning.MAX_EDIT_PAIR_LIMIT)
+    retrieval_limit: int = Field(10, ge=1, le=feedback_learning.MAX_RETRIEVAL_LIMIT)
+    positive_min: int = Field(1, ge=1, le=5)
+    positive_max: int = Field(3, ge=1, le=5)
+    contrast_min: int = Field(1, ge=0, le=5)
+    contrast_max: int = Field(2, ge=0, le=5)
+    edit_pair_min: int = Field(1, ge=0, le=5)
+    edit_pair_max: int = Field(2, ge=0, le=5)
+    target_text: Optional[str] = Field(None, max_length=2000)
+    objective: Optional[str] = Field(None, max_length=500)
+    experiment_hypothesis: Optional[str] = Field(None, max_length=1000)
+    hard_constraints: Optional[str] = Field(None, max_length=2000)
+
+
+# The strategy parameters a generation request may carry. A request without
+# them behaves exactly as it did before T10.6.6.
+STRATEGY_INPUT_FIELDS = frozenset(StrategyPackageFields.model_fields)
+
+
+class WritingTurnRequest(Input, StrategyPackageFields):
     client_turn_id: UUID
     text: str = Field(min_length=1, max_length=4000)
+    # The fingerprint of the strategy package the client confirmed. It is
+    # the switch between the plain generation and the strategy generation:
+    # without it the turn runs without a strategy package, with it the
+    # server rebuilds the package, recomputes the fingerprint and opens the
+    # confirmation gate before any model is called.
+    strategy_package_fingerprint: Optional[str] = Field(None, min_length=16, max_length=128)
 
 
 class WritingAcceptRequest(Input):
@@ -442,7 +481,8 @@ def list_positioning_experiments(account_id: int, uid: int = Depends(current_use
 
 async def generate_copywriting_turn(*, idea: str, user_text: str, conversation: list[dict[str, str]],
                                     skill: dict[str, Any] | None, account_strategy: dict[str, Any],
-                                    source_topic: dict[str, Any] | None, access_token: str) -> dict[str, Any]:
+                                    source_topic: dict[str, Any] | None, access_token: str,
+                                    strategy_package: dict[str, Any] | None = None) -> dict[str, Any]:
     node_url = os.getenv("CREATOR_AGENT_URL", "http://127.0.0.1:8765/internal/copywriting")
     secret = os.getenv("CREATOR_SERVICE_SECRET")
     parsed = httpx.URL(node_url).copy_with(path='/internal/copywriting', query=None, fragment=None)
@@ -451,6 +491,11 @@ async def generate_copywriting_turn(*, idea: str, user_text: str, conversation: 
     request_body = {"idea": idea, "userText": user_text, "conversation": conversation[-40:],
                     "skill": {"name": skill["name"], "instruction": skill["instruction"]} if skill else None,
                     "accountStrategy": account_strategy, "sourceTopic": source_topic}
+    if strategy_package is not None:
+        # The confirmed strategy package travels with the generation. The Node
+        # agent validates the shape of it and turns it into a bounded
+        # context; a request without a package keeps the previous body.
+        request_body["strategy_package"] = strategy_package
     try:
         async with httpx.AsyncClient(timeout=50, follow_redirects=False, trust_env=False) as client:
             response = await client.post(parsed, json=request_body, headers={
@@ -547,6 +592,12 @@ async def create_writing_turn(session_id: int, body: WritingTurnRequest, uid: in
         if not session:
             raise HTTPException(404, '文案会话不存在')
         account_owned(db, session['account_id'], uid)
+        # T10.6.6 the strategy of this generation. The gate opens before the
+        # turn is claimed and long before the Node agent is called: an
+        # unconfirmed, a tampered and a foreign strategy never reaches a
+        # model, and a refused generation leaves no turn behind.
+        generation_strategy = _resolve_generation_strategy(
+            db, uid=uid, account_id=session['account_id'], session_id=session_id, body=body)
         turn, claimed, reply = copywriting.create_turn_claim(db, user_id=uid, session_id=session_id,
                                                               client_turn_id=body.client_turn_id, message=body.text.strip())
         if not claimed:
@@ -565,7 +616,9 @@ async def create_writing_turn(session_id: int, body: WritingTurnRequest, uid: in
     try:
         result = await generate_copywriting_turn(idea=idea, user_text=body.text, conversation=conversation,
                                                 skill=skill, account_strategy=strategy, source_topic=source_topic,
-                                                access_token=access_token)
+                                                access_token=access_token,
+                                                strategy_package=(generation_strategy['package']
+                                                                  if generation_strategy else None))
         if not copywriting.valid_draft(result):
             raise HTTPException(502, "文案服务返回无效结果")
         import json
@@ -573,6 +626,19 @@ async def create_writing_turn(session_id: int, body: WritingTurnRequest, uid: in
         with get_db_session() as db:
             message = copywriting.complete_turn(db, user_id=uid, session_id=session_id,
                                                 turn_id=turn["id"], reply=reply_text)
+            if generation_strategy is not None:
+                # T10.6.6 the generation context of this generation. The row
+                # is written in the transaction of the completed turn: a
+                # generation that failed, timed out or was cancelled writes
+                # nothing at all.
+                feedback_learning.append_strategy_generation_context(
+                    db, user_id=uid, account_id=session['account_id'],
+                    package=generation_strategy['package'],
+                    draft_session_id=session_id,
+                    input_digest=feedback_learning.generation_input_digest(
+                        fingerprint=generation_strategy['fingerprint'],
+                        draft_session_id=session_id, turn_id=turn['id'],
+                        idea=idea, user_text=body.text))
         return {"message": message}
     except (Exception, asyncio.CancelledError) as exc:
         with get_db_session() as db:
@@ -1060,7 +1126,7 @@ def preview_account_strategy(
     return preview
 
 
-class StrategyConfirmationRequest(Input):
+class StrategyConfirmationRequest(Input, StrategyPackageFields):
     """The explicit confirmation of one strategy package.
 
     The body carries the fingerprint of the confirmed package and the very
@@ -1072,30 +1138,17 @@ class StrategyConfirmationRequest(Input):
     fingerprint: str = Field(min_length=16, max_length=128)
     draft_session_id: Optional[int] = Field(None, gt=0)
     policy_snapshot_id: Optional[int] = Field(None, gt=0)
-    reference_time: Optional[datetime] = None
+    # The role policy is the one field a confirmation cannot do without: it
+    # carries the product decision of the positive and the contrast roles.
     role_policy: str = Field(min_length=1, max_length=2000)
-    objective_mapping: Optional[str] = Field(None, max_length=2000)
-    max_chars: int = Field(4000, ge=1, le=feedback_learning.MAX_CASE_CONTEXT_CHARS)
-    publication_limit: int = Field(20, ge=1, le=feedback_learning.MAX_PUBLICATION_LIMIT)
-    edit_pair_limit: int = Field(10, ge=1, le=feedback_learning.MAX_EDIT_PAIR_LIMIT)
-    retrieval_limit: int = Field(10, ge=1, le=feedback_learning.MAX_RETRIEVAL_LIMIT)
-    positive_min: int = Field(1, ge=1, le=5)
-    positive_max: int = Field(3, ge=1, le=5)
-    contrast_min: int = Field(1, ge=0, le=5)
-    contrast_max: int = Field(2, ge=0, le=5)
-    edit_pair_min: int = Field(1, ge=0, le=5)
-    edit_pair_max: int = Field(2, ge=0, le=5)
-    target_text: Optional[str] = Field(None, max_length=2000)
-    objective: Optional[str] = Field(None, max_length=500)
-    experiment_hypothesis: Optional[str] = Field(None, max_length=1000)
-    hard_constraints: Optional[str] = Field(None, max_length=2000)
 
 
-def _strategy_confirmation_inputs(body: StrategyConfirmationRequest) -> dict:
-    """The parsed strategy inputs of one confirmation request.
+def _strategy_confirmation_inputs(body: StrategyConfirmationRequest | WritingTurnRequest) -> dict:
+    """The parsed strategy inputs of one confirmation or generation request.
 
     The parsed values are the ones the fingerprint is computed from, so the
-    confirmation always describes the same strategy the preview showed.
+    confirmation always describes the same strategy the preview showed and
+    the generation always rebuilds the strategy that was confirmed.
     """
     return {
         'role_policy': _case_role_policy(body.role_policy),
@@ -1112,6 +1165,74 @@ def _strategy_confirmation_inputs(body: StrategyConfirmationRequest) -> dict:
         'edit_pair_limit': body.edit_pair_limit,
         'retrieval_limit': body.retrieval_limit,
     }
+
+
+def _strategy_turn_requested(body: WritingTurnRequest) -> bool:
+    """Whether this generation request carries a strategy package.
+
+    The fingerprint is the switch: a request without one runs without a
+    strategy package, exactly as it did before T10.6.6. A request that
+    carries strategy parameters without the fingerprint of a confirmed
+    package is refused: a strategy nobody confirmed must never reach a
+    model.
+
+    Only a parameter that differs from its default counts: a client that
+    sends the default values of the fields it does not use is not a
+    strategy request.
+    """
+    if body.strategy_package_fingerprint is not None:
+        return True
+    defaults = StrategyPackageFields.model_fields
+    meaningful = {name for name in (body.model_fields_set & STRATEGY_INPUT_FIELDS)
+                  if getattr(body, name) != defaults[name].default}
+    if meaningful:
+        raise HTTPException(422, "生成策略参数必须同时携带 strategy_package_fingerprint")
+    return False
+
+
+def _resolve_generation_strategy(db, *, uid: int, account_id: int, session_id: int,
+                                 body: WritingTurnRequest) -> dict | None:
+    """Open the strategy gate of one generation.
+
+    Returns None for a request without a strategy package. For a request with
+    one the service rebuilds the package from the inputs of the request,
+    recomputes the fingerprint and opens the confirmation gate of T10.6.4.
+
+    Every failure - an unusable role policy, a fingerprint that does not
+    describe the request, a missing, a stale, an expired or a foreign
+    confirmation - is refused here, before the Node agent is called, so no
+    model ever sees an unconfirmed strategy.
+    """
+    if not _strategy_turn_requested(body):
+        return None
+    _case_role_count_ranges(body.positive_min, body.positive_max,
+                            body.contrast_min, body.contrast_max,
+                            body.edit_pair_min, body.edit_pair_max)
+    inputs = _strategy_confirmation_inputs(body)
+    # The reference moment is the moment of the confirmed read: the client
+    # sends back the decision moment of its preview.
+    cutoff = utc_time(body.reference_time, "参考时刻") if body.reference_time is not None else None
+    try:
+        target = (body.target_text or '').strip() or None
+        if target is None:
+            target = feedback_learning.account_goal_target_text(
+                db, user_id=uid, account_id=account_id)
+        return feedback_learning.resolve_confirmed_strategy(
+            db, user_id=uid, account_id=account_id,
+            fingerprint=body.strategy_package_fingerprint,
+            draft_session_id=session_id,
+            reference_time=cutoff,
+            target_text=target,
+            objective=body.objective,
+            experiment_hypothesis=body.experiment_hypothesis,
+            **inputs)
+    except feedback_learning.StrategyConfirmationError as error:
+        # The fixed code and the fixed message of the failure: the expected
+        # fingerprint, the snapshot and the session never leave here.
+        raise HTTPException(409, {'code': error.code,
+                                  'message': error.message}) from None
+    except ValueError as error:
+        raise HTTPException(422, _case_retrieval_error_detail(error)) from None
 
 
 def _strategy_confirmation_payload(record: dict) -> dict:

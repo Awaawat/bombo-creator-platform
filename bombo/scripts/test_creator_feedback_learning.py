@@ -89,6 +89,13 @@ class _FakeResult:
         assert len(self.rows) == 1
         return self.rows[0]
 
+    def scalar_one_or_none(self):
+        assert len(self.rows) <= 1
+        return self.rows[0] if self.rows else None
+
+    def __iter__(self):
+        return iter(self.rows)
+
 
 class _ScoreDB:
     def __init__(self, *, owner_matches=True):
@@ -6721,3 +6728,722 @@ def test_strategy_confirmation_migration_sql_is_idempotent_and_append_only():
     table_body = table_body.split(');', 1)[0]
     assert 'UPDATE' not in table_body.upper()
     assert 'DELETE FROM' not in table_body.upper()
+
+
+# T10.6.6 the generation with a confirmed strategy package
+
+
+def _turn_session(**overrides):
+    """The draft session the generation tests write into."""
+    session = {
+        'id': 5, 'user_id': 11, 'account_id': 21,
+        'idea': '写一篇露营笔记',
+        'skill_snapshot': None,
+        'source_topic': None,
+    }
+    session.update(overrides)
+    return session
+
+
+def _uuid_text(value):
+    """The canonical text of a client turn id.
+
+    The request carries the id as a string, the service carries it as a
+    UUID, so both are compared in the same form.
+    """
+    from uuid import UUID
+    if isinstance(value, UUID):
+        return value.hex
+    return str(value)
+
+
+class _GenerationTurnDB(_StrategyConfirmationDB):
+    """Fake session of one generation turn with a strategy package.
+
+    It joins the confirmation fake (the strategy package read, the
+    confirmation table and the account ownership), the append-only
+    generation context table and the drafting tables of one turn, so a whole
+    generation runs without a database and without a model.
+    """
+
+    def __init__(self, *, accounts=None, draft_sessions=None, messages=None, **kwargs):
+        super().__init__(accounts=accounts, **kwargs)
+        self.draft_sessions = list(draft_sessions if draft_sessions is not None
+                                   else [_turn_session()])
+        self.messages = list(messages or [])
+        self.contexts: list[dict] = []
+        self.next_context_id = 1
+        self.next_message_id = 1
+
+    def _owned_messages(self, params):
+        return [row for row in self.messages
+                if row['user_id'] == params['uid']
+                and row['session_id'] == params['sid']]
+
+    def execute(self, statement, params):
+        sql = str(statement)
+        flat = ' '.join(sql.split())
+        if 'INSERT INTO creator_generation_contexts' in flat:
+            self.statements.append((sql, dict(params)))
+            owner = next((row for row in self.accounts
+                          if row['id'] == params.get('aid')
+                          and row['user_id'] == params.get('uid')), None)
+            if owner is None:
+                raise ValueError('account ownership does not match user/account')
+            row = {
+                'id': self.next_context_id,
+                'user_id': params['uid'], 'account_id': params['aid'],
+                'draft_session_id': params.get('session'),
+                'policy_snapshot_id': params.get('snapshot'),
+                'selected_case_ids': json.loads(params.get('case_ids') or '[]'),
+                'selected_score_ids': json.loads(params.get('score_ids') or '[]'),
+                'generation_model': params.get('model'),
+                'generation_model_version': params.get('model_version'),
+                'prompt_template_version': params.get('template_version'),
+                'input_digest': params.get('digest'),
+                'decision_at': params.get('decision_at'),
+                'observation_watermark': params.get('watermark'),
+                'strategy_package_schema_version': params.get('package_version'),
+                'created_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+            }
+            self.next_context_id += 1
+            self.contexts.append(row)
+            return _FakeResult([row])
+        if 'INSERT INTO creator_draft_messages' in flat:
+            self.statements.append((sql, dict(params)))
+            if 'reply' in params:
+                role, text = 'assistant', params['reply']
+                # The answer of the agent carries the id of the turn it
+                # answers.
+                reply_to = params['turn_id']
+            else:
+                role, text = 'user', params['message']
+                reply_to = None
+            row = {
+                'id': self.next_message_id,
+                'user_id': params['uid'], 'session_id': params['sid'],
+                'client_turn_id': _uuid_text(params.get('turn_id')),
+                'reply_to_message_id': reply_to,
+                'role': role, 'text': text,
+                'state': 'running' if role == 'user' else 'complete',
+                'created_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+            }
+            self.next_message_id += 1
+            self.messages.append(row)
+            return _FakeResult([row])
+        if 'UPDATE creator_draft_messages' in flat:
+            self.statements.append((sql, dict(params)))
+            if 'RETURNING id' in flat:
+                # The completion of the turn: only a running user message of
+                # this very turn can be completed.
+                row = next((row for row in self._owned_messages(params)
+                            if row['id'] == params['turn_id']
+                            and row['role'] == 'user'
+                            and row['state'] == 'running'), None)
+                if row is None:
+                    return _FakeResult([])
+                row['state'] = 'complete'
+                return _FakeResult([{'id': row['id']}])
+            if 'state=:state' in flat:
+                # The failure of the turn: a running user message only.
+                row = next((row for row in self._owned_messages(params)
+                            if row['id'] == params['turn_id']
+                            and row['role'] == 'user'
+                            and row['state'] == 'running'), None)
+                if row is not None:
+                    row['state'] = params['state']
+                return _FakeResult([])
+            # The cleanup of the turns that ran for more than two minutes.
+            for row in self._owned_messages(params):
+                if row['role'] == 'user' and row['state'] == 'running':
+                    row['state'] = 'failed'
+            return _FakeResult([])
+        if 'FROM creator_draft_messages' in flat:
+            self.statements.append((sql, dict(params)))
+            if 'client_turn_id=:turn_id' in flat:
+                rows = [row for row in self._owned_messages(params)
+                        if _uuid_text(row['client_turn_id']) == _uuid_text(params['turn_id'])
+                        and row['role'] == 'user']
+                return _FakeResult(rows)
+            if 'reply_to_message_id=:message_id' in flat:
+                rows = [row for row in self._owned_messages(params)
+                        if row['reply_to_message_id'] == params['message_id']
+                        and row['role'] == 'assistant']
+                return _FakeResult(rows)
+            if 'SELECT 1 FROM creator_draft_messages' in flat:
+                rows = [row for row in self._owned_messages(params)
+                        if row['state'] == 'running']
+                return _FakeResult([{'1': 1}] if rows else [])
+            if 'AS request' in flat:
+                rows = []
+                for row in self._owned_messages(params):
+                    if row['role'] != 'assistant' or row['state'] != 'complete':
+                        continue
+                    request = next((item for item in self.messages
+                                    if item['id'] == row['reply_to_message_id']), None)
+                    if request is None or request['state'] != 'complete':
+                        continue
+                    rows.append({'request': request['text'], 'response': row['text']})
+                return _FakeResult(rows)
+            raise AssertionError(f'unexpected message query: {flat}')
+        if 'FROM creator_draft_sessions WHERE' in flat:
+            self.statements.append((sql, dict(params)))
+            rows = [row for row in self.draft_sessions
+                    if row['id'] == params['sid'] and row['user_id'] == params['uid']]
+            return _FakeResult(rows)
+        if 'SELECT strategy FROM account_strategies' in flat:
+            self.statements.append((sql, dict(params)))
+            rows = [row['strategy'] for row in self.strategies
+                    if row['account_id'] == params['aid']]
+            return _FakeResult(rows)
+        return super().execute(statement, params)
+
+
+def _turn_db(**overrides):
+    """One account with an active snapshot and one draft session."""
+    return _GenerationTurnDB(**_package_fixtures(**overrides))
+
+
+def _turn_client(monkeypatch, db, *, user_id=11):
+    """A TestClient of the creator router for the generation turn."""
+    return _case_retrieval_client(monkeypatch, db, user_id=user_id)
+
+
+class _FakeNodeResponse:
+    """The answer of the Node agent of one generation."""
+
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self.payload = payload if payload is not None else {
+            'title': '露营清单', 'body': '正文', 'hashtags': ['露营']}
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+class _FakeNodeClient:
+    """A fake httpx client that records the Node request of a generation."""
+
+    def __init__(self, *, response=None, error=None):
+        self.response = response if response is not None else _FakeNodeResponse()
+        self.error = error
+        self.requests: list[dict] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def post(self, url, json=None, headers=None):
+        self.requests.append({'url': str(url), 'body': json, 'headers': headers})
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+class _BlockingNodeClient(_FakeNodeClient):
+    """A fake Node agent that never answers: the caller is cancelled."""
+
+    async def post(self, url, json=None, headers=None):
+        self.requests.append({'url': str(url), 'body': json, 'headers': headers})
+        await __import__('asyncio').Event().wait()
+
+
+def _install_node(monkeypatch, *, response=None, error=None, blocking=False):
+    """Install the fake Node agent; it records every call of the turn."""
+    client = (_BlockingNodeClient() if blocking
+              else _FakeNodeClient(response=response, error=error))
+    monkeypatch.setenv('CREATOR_AGENT_URL', 'http://127.0.0.1:8765/internal/copywriting')
+    monkeypatch.setenv('CREATOR_SERVICE_SECRET', 'test-service-secret')
+    import httpx
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: client)
+    return client
+
+
+def _turn_headers():
+    """The login of a generation request."""
+    return {'Authorization': 'Bearer test-token'}
+
+
+def _turn_body(*, fingerprint=None, client_turn_id=None, text='写一篇露营笔记',
+               strategy=True, **overrides):
+    """The body of one generation request.
+
+    The strategy parameters are the very same values the preview and the
+    confirmation use, so the server recomputes the same fingerprint.
+    """
+    from uuid import uuid4
+    body = {'client_turn_id': str(client_turn_id or uuid4()), 'text': text}
+    if strategy:
+        body['role_policy'] = json.dumps(_role_policy(), ensure_ascii=False)
+        body['reference_time'] = _retrieval_reference_time().isoformat()
+        body.update({'positive_min': 1, 'positive_max': 2,
+                     'contrast_min': 0, 'contrast_max': 1,
+                     'edit_pair_min': 1, 'edit_pair_max': 1,
+                     'max_chars': 4000})
+        if fingerprint is not None:
+            body['strategy_package_fingerprint'] = fingerprint
+    body.update(overrides)
+    return body
+
+
+def _confirm_turn_strategy(client, db, **overrides):
+    """Preview and confirm one strategy package for the draft session.
+
+    The preview, the confirmation and the generation use the very same
+    inputs, so the fingerprint of the preview is the fingerprint the
+    generation is checked against.
+    """
+    params = {
+        'role_policy': json.dumps(_role_policy(), ensure_ascii=False),
+        'reference_time': _retrieval_reference_time().isoformat(),
+        'positive_min': 1, 'positive_max': 2,
+        'contrast_min': 0, 'contrast_max': 1,
+        'edit_pair_min': 1, 'edit_pair_max': 1,
+        'max_chars': 4000,
+    }
+    params.update(overrides)
+    preview = client.get('/api/creator/accounts/21/strategy-preview',
+                         params={**params, 'draft_session_id': 5})
+    assert preview.status_code == 200, preview.text
+    fingerprint = preview.json()['confirmation']['fingerprint']
+    confirmed = client.post('/api/creator/accounts/21/strategy-confirmation',
+                            json={**params, 'fingerprint': fingerprint,
+                                  'draft_session_id': 5})
+    assert confirmed.status_code == 200, confirmed.text
+    return fingerprint
+
+
+def test_writing_turn_request_accepts_the_optional_strategy_parameters():
+    """The turn request carries the optional strategy parameters and the
+    fingerprint of the confirmed package."""
+    from uuid import uuid4
+    from src.api.creator_router import WritingTurnRequest
+    body = WritingTurnRequest(
+        client_turn_id=uuid4(), text='写一篇露营笔记',
+        strategy_package_fingerprint='sha256:' + 'a' * 64,
+        role_policy=json.dumps(_role_policy(), ensure_ascii=False),
+        reference_time=_retrieval_reference_time(),
+        positive_min=1, positive_max=2,
+        contrast_min=0, contrast_max=1,
+        edit_pair_min=1, edit_pair_max=1,
+        max_chars=4000,
+        target_text='露营装备', objective='涨粉',
+        experiment_hypothesis='标题带数字更好',
+        hard_constraints=json.dumps(['不使用绝对化用语'], ensure_ascii=False))
+    assert body.strategy_package_fingerprint.startswith('sha256:')
+    assert body.max_chars == 4000
+    assert body.positive_min == 1
+    assert body.hard_constraints == '["不使用绝对化用语"]'
+    # A turn without any strategy parameter stays valid: the plain
+    # generation is unchanged.
+    plain = WritingTurnRequest(client_turn_id=uuid4(), text='写一篇露营笔记')
+    assert plain.strategy_package_fingerprint is None
+    assert plain.role_policy is None
+    assert plain.reference_time is None
+
+
+def test_generation_without_a_confirmation_fails_before_the_node_call(monkeypatch):
+    """Nobody confirmed the strategy: the turn fails and no model is called."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=_preview_fingerprint()),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_not_confirmed'
+    # The gate is before the Node call: not one request reached the model.
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_generation_with_a_tampered_fingerprint_fails_before_the_node_call(monkeypatch):
+    """A fingerprint that does not describe the request is refused."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    tampered = _preview_fingerprint()[:-1] + ('0' if _preview_fingerprint()[-1] != '0' else '1')
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=tampered),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_fingerprint_mismatch'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_generation_with_a_confirmation_of_another_account_fails_before_the_node_call(monkeypatch):
+    """A confirmation of another account never opens the gate."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    db.confirmations.append({
+        'id': 99, 'user_id': 12, 'account_id': 31,
+        'draft_session_id': 5, 'policy_snapshot_id': 901,
+        'fingerprint': _preview_fingerprint(),
+        'confirmed_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+        'decision_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+        'observation_watermark': datetime(2026, 2, 1, tzinfo=timezone.utc),
+        'expires_at': datetime(2026, 3, 1, tzinfo=timezone.utc),
+        'created_at': datetime(2026, 2, 1, tzinfo=timezone.utc),
+    })
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=_preview_fingerprint()),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_not_confirmed'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_generation_with_a_tampered_role_policy_fails_before_the_node_call(monkeypatch):
+    """The parameters of the request are part of the fingerprint: a changed
+    role policy is a different strategy and is refused."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+    tampered = json.dumps(_role_policy(positive_min_objective_reward=0.9),
+                          ensure_ascii=False)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint,
+                                            role_policy=tampered),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_fingerprint_mismatch'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_generation_with_strategy_parameters_but_without_a_fingerprint_fails(monkeypatch):
+    """Strategy parameters without the fingerprint of a confirmed package are
+    refused before the Node call."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(strategy=True),
+                            headers=_turn_headers())
+
+    assert response.status_code == 422
+    assert 'strategy_package_fingerprint' in response.json()['detail']
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_confirmed_strategy_travels_with_the_node_request(monkeypatch):
+    """The confirmed strategy package travels with the generation."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 200
+    assert len(node.requests) == 1
+    package = node.requests[0]['body']['strategy_package']
+    assert package['schema_version'] == 'strategy-package-1'
+    assert package['policy_snapshot_id'] == 901
+    assert [case['case_id'] for case in package['positive_cases']] == ['publication:7']
+    assert [case['case_id'] for case in package['edit_cases']] == ['user_edit:5:42']
+    assert package['decision_at'] == package['observation_watermark']
+
+
+def test_successful_generation_appends_exactly_one_generation_context(monkeypatch):
+    """A generation that succeeded appends exactly one generation context."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 200
+    assert len(node.requests) == 1
+    assert len(db.contexts) == 1
+    row = db.contexts[0]
+    assert row['user_id'] == 11 and row['account_id'] == 21
+    assert row['draft_session_id'] == 5
+    assert row['policy_snapshot_id'] == 901
+    assert row['strategy_package_schema_version'] == 'strategy-package-1'
+    assert row['input_digest'].startswith('sha256:')
+    # The context table is written with one insert and never with an
+    # update or a delete: a recorded context can only be appended to.
+    context_statements = [sql for sql, _ in db.statements
+                          if 'creator_generation_contexts' in sql]
+    assert len(context_statements) == 1
+    assert context_statements[0].strip().upper().startswith('INSERT INTO')
+
+
+def test_generation_context_takes_its_values_from_the_strategy_package(monkeypatch):
+    """Every value of the context comes from the very package that was
+    generated with; nothing is invented."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint,
+                                            text='写一篇露营笔记，列出装备'),
+                            headers=_turn_headers())
+
+    assert response.status_code == 200
+    package = node.requests[0]['body']['strategy_package']
+    row = db.contexts[0]
+    # The two moments are the moments of the package: one read, one moment.
+    assert row['decision_at'] == datetime.fromisoformat(package['decision_at'])
+    assert row['observation_watermark'] == datetime.fromisoformat(
+        package['observation_watermark'])
+    assert row['decision_at'] == row['observation_watermark']
+    # The selected cases are the cases of the package, in the order of the
+    # package; the score IDs stay empty, the package names no score.
+    assert row['selected_case_ids'] == ['publication:7', 'user_edit:5:42']
+    assert row['selected_score_ids'] == []
+    # The model labels are unknown to the caller and stay empty.
+    assert row['generation_model'] is None
+    assert row['generation_model_version'] is None
+    assert row['prompt_template_version'] is None
+    # The digest is a digest, never a copy of the input.
+    assert row['input_digest'].startswith('sha256:')
+    assert '露营' not in row['input_digest']
+
+
+def test_failed_generation_appends_no_generation_context(monkeypatch):
+    """A generation the Node agent refused writes no context."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch, response=_FakeNodeResponse(status_code=500))
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 503
+    assert len(node.requests) == 1
+    assert db.contexts == []
+
+
+def test_timed_out_generation_appends_no_generation_context(monkeypatch):
+    """A generation that timed out writes no context."""
+    import httpx
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch, error=httpx.TimeoutException('timeout'))
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 504
+    assert len(node.requests) == 1
+    assert db.contexts == []
+
+
+def test_cancelled_generation_appends_no_context_and_leaves_the_session_usable(monkeypatch):
+    """A cancelled generation writes no context and the session can be used
+    again."""
+    import asyncio
+    from src.api.creator_router import create_writing_turn, WritingTurnRequest
+    db = _turn_db()
+    node = _install_node(monkeypatch, blocking=True)
+    client = _turn_client(monkeypatch, db)
+    fingerprint = _confirm_turn_strategy(client, db)
+    body = WritingTurnRequest(**_turn_body(fingerprint=fingerprint))
+
+    async def scenario():
+        task = asyncio.create_task(create_writing_turn(
+            session_id=5, body=body, uid=11,
+            authorization='Bearer test-token'))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert len(node.requests) == 1
+    assert db.contexts == []
+    turn = next(row for row in db.messages if row['role'] == 'user')
+    assert turn['state'] == 'cancelled'
+    # The session is not stuck: the next turn of the same session runs.
+    _install_node(monkeypatch)
+    retry = client.post('/api/creator/writing-sessions/5/turns',
+                         json=_turn_body(fingerprint=fingerprint),
+                         headers=_turn_headers())
+    assert retry.status_code == 200
+    assert len(db.contexts) == 1
+
+
+def test_generation_without_strategy_parameters_keeps_the_previous_behaviour(monkeypatch):
+    """A turn without a strategy package is the plain generation of before:
+    the Node request carries no package and no context is written."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(strategy=False),
+                            headers=_turn_headers())
+
+    assert response.status_code == 200
+    assert len(node.requests) == 1
+    assert 'strategy_package' not in node.requests[0]['body']
+    assert db.contexts == []
+
+
+def test_repeated_client_turn_id_writes_one_context(monkeypatch):
+    """The turn stays idempotent: the same client turn id answers with the
+    same message and writes no second context."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+    body = _turn_body(fingerprint=fingerprint)
+
+    first = client.post('/api/creator/writing-sessions/5/turns',
+                        json=body, headers=_turn_headers())
+    second = client.post('/api/creator/writing-sessions/5/turns',
+                         json=body, headers=_turn_headers())
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()['replayed'] is True
+    assert second.json()['message'] == first.json()['message']
+    # The model was called once and the context was written once.
+    assert len(node.requests) == 1
+    assert len(db.contexts) == 1
+
+
+def test_node_failures_answer_with_the_fixed_safe_messages(monkeypatch):
+    """Every failure of the Node agent answers with a fixed message; no
+    internal detail leaves the server."""
+    import httpx
+    cases = [
+        (_FakeNodeResponse(status_code=500), 503, '文案服务暂不可用'),
+        (_FakeNodeResponse(status_code=422), 422, '该请求无法生成文案'),
+        (_FakeNodeResponse(status_code=200, payload={'title': 'x'}), 502, '文案服务返回无效结果'),
+        (_FakeNodeResponse(status_code=200, payload=ValueError('not json')), 502, '文案服务返回无效结果'),
+    ]
+    for response, status, message in cases:
+        db = _turn_db()
+        client = _turn_client(monkeypatch, db)
+        _install_node(monkeypatch, response=response)
+        fingerprint = _confirm_turn_strategy(client, db)
+
+        answer = client.post('/api/creator/writing-sessions/5/turns',
+                              json=_turn_body(fingerprint=fingerprint),
+                              headers=_turn_headers())
+
+        assert answer.status_code == status, answer.text
+        assert answer.json()['detail'] == message
+        assert 'test-service-secret' not in answer.text
+        assert 'Traceback' not in answer.text
+        assert db.contexts == []
+
+    # A connection failure is the same fixed answer.
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    _install_node(monkeypatch, error=httpx.ConnectError('connect'))
+    fingerprint = _confirm_turn_strategy(client, db)
+    answer = client.post('/api/creator/writing-sessions/5/turns',
+                          json=_turn_body(fingerprint=fingerprint),
+                          headers=_turn_headers())
+    assert answer.status_code == 503
+    assert answer.json()['detail'] == '文案服务暂不可用'
+    assert db.contexts == []
+
+
+def test_expired_confirmation_fails_before_the_node_call(monkeypatch):
+    """A confirmation whose time is over refuses the generation."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+    # The confirmation of the caller exists, but its time is over.
+    db.confirmations[0]['expires_at'] = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_confirmation_expired'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_confirmation_of_another_strategy_fails_before_the_node_call(monkeypatch):
+    """A confirmation that describes another strategy is not a confirmation of
+    this one."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+    # The only confirmation of the binding describes another strategy.
+    db.confirmations[0]['fingerprint'] = 'sha256:' + 'b' * 64
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint),
+                            headers=_turn_headers())
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'strategy_confirmation_stale'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_unusable_role_policy_fails_before_the_node_call(monkeypatch):
+    """A role policy the service can not execute refuses the generation."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint,
+                                            role_policy='{"positive_min_objective_reward": 3}'),
+                            headers=_turn_headers())
+
+    assert response.status_code == 422
+    assert response.json()['detail'] == '角色策略无效：请检查必填字段与阈值取值范围'
+    assert node.requests == []
+    assert db.contexts == []
+
+
+def test_impossible_case_ranges_fail_before_the_node_call(monkeypatch):
+    """A case range that can not be filled refuses the generation."""
+    db = _turn_db()
+    client = _turn_client(monkeypatch, db)
+    node = _install_node(monkeypatch)
+    fingerprint = _confirm_turn_strategy(client, db)
+
+    response = client.post('/api/creator/writing-sessions/5/turns',
+                            json=_turn_body(fingerprint=fingerprint,
+                                            positive_min=3, positive_max=1),
+                            headers=_turn_headers())
+
+    assert response.status_code == 422
+    assert response.json()['detail'] == '角色数量区间无效：正向案例最低数量不能高于最高数量'
+    assert node.requests == []
+    assert db.contexts == []

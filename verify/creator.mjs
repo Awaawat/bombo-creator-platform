@@ -544,6 +544,7 @@ try {
   pythonLines = createInterface({ input: pythonChild.stdout });
   pythonLines.on('line', line => { if (/^Task (9|10)/.test(line)) console.log(line); });
   let nodeStats;
+  let nodeEndpoint;
   if (e2e) {
     const fastApiLine = await readLine(pythonLines, line => line.startsWith('BOMBO_FASTAPI_READY '));
     const fastApi = JSON.parse(fastApiLine.slice('BOMBO_FASTAPI_READY '.length));
@@ -552,7 +553,7 @@ try {
     });
     nodeLines = createInterface({ input: nodeChild.stdout });
     const nodeLine = await readLine(nodeLines, line => line.startsWith('BOMBO_NODE_READY '));
-    const nodeEndpoint = JSON.parse(nodeLine.slice('BOMBO_NODE_READY '.length));
+    nodeEndpoint = JSON.parse(nodeLine.slice('BOMBO_NODE_READY '.length));
     pythonChild.stdin.write(`BOMBO_NODE_READY ${JSON.stringify({ url: nodeEndpoint.url, serviceSecret: nodeEndpoint.serviceSecret })}\n`);
     pythonChild.stdin.end();
     nodeStats = () => new Promise((resolve, reject) => {
@@ -569,6 +570,51 @@ try {
     const stats = await nodeStats();
     if (stats.prompts !== 4 || stats.generationCalls !== 2 || stats.writingCalls !== 2) throw new Error(`Unexpected fake model counts: ${JSON.stringify(stats)}`);
     console.log(`Node fake-model counts: ${JSON.stringify(stats)}`);
+
+    // T10.6.6: the FastAPI to Node contract of the strategy package. The
+    // Node agent accepts the package the FastAPI service sends, refuses a
+    // package it does not understand as a whole, and keeps the previous
+    // body of a generation without a package.
+    const strategyPackage = {
+      objective: null,
+      policy_snapshot_id: 901,
+      weights: { reach: 0.5, followers: 0.3, engagement: 0.2 },
+      market_regime: 'steady',
+      limitations: [{ code: 'no_contrast_cases', message: '本次没有可用的对照案例' }],
+      positive_cases: [{ role: 'positive', case_id: 'publication:7', case_type: 'published_content', preference_provenance: 'historical_publication_without_version', maturity_status: 'mature', case_score: 0.57, title: '露营清单', summary: null }],
+      contrast_cases: [],
+      edit_cases: [{ role: 'edit', case_id: 'user_edit:5:42', case_type: 'user_edit', preference_provenance: 'user_edited_version', maturity_status: 'mature', case_score: 0.31, original_title: '原标题', original_summary: '原摘要', edited_title: '用户改标题', edited_summary: '用户改摘要' }],
+      experiment_hypothesis: null,
+      hard_constraints: null,
+      decision_at: '2026-01-31T00:00:00+00:00',
+      observation_watermark: '2026-01-31T00:00:00+00:00',
+      schema_version: 'strategy-package-1',
+    };
+    const copywritingUrl = nodeEndpoint.url.replace('/internal/topics', '/internal/copywriting');
+    const nodeHeaders = { 'content-type': 'application/json', 'x-bombo-service-key': nodeEndpoint.serviceSecret, authorization: 'Bearer isolated-e2e-token' };
+    const writingBody = {
+      idea: '真实价值', userText: '创作要求', conversation: [],
+      skill: { name: '自定义结构', instruction: '自定义结构' },
+      accountStrategy: { core_values: [{ name: '真实价值' }] },
+      sourceTopic: { title: 'Fake topic 1' },
+    };
+    const plainTurn = await fetch(copywritingUrl, { method: 'POST', headers: nodeHeaders, body: JSON.stringify(writingBody) });
+    if (plainTurn.status !== 200) throw new Error(`The Node agent must keep the generation without a strategy package working (status ${plainTurn.status})`);
+    const strategyTurn = await fetch(copywritingUrl, { method: 'POST', headers: nodeHeaders, body: JSON.stringify({ ...writingBody, strategy_package: strategyPackage }) });
+    if (strategyTurn.status !== 200) throw new Error(`The Node agent must accept the confirmed strategy package (status ${strategyTurn.status})`);
+    const unknownField = await fetch(copywritingUrl, { method: 'POST', headers: nodeHeaders, body: JSON.stringify({ ...writingBody, strategy_package: { ...strategyPackage, unknown_field: true } }) });
+    if (unknownField.status !== 400) throw new Error(`An unknown strategy package field must be refused with 400 (status ${unknownField.status})`);
+    const unknownVersion = await fetch(copywritingUrl, { method: 'POST', headers: nodeHeaders, body: JSON.stringify({ ...writingBody, strategy_package: { ...strategyPackage, schema_version: 'strategy-package-2' } }) });
+    if (unknownVersion.status !== 400) throw new Error(`An unknown strategy package version must be refused with 400 (status ${unknownVersion.status})`);
+    console.log('T10.6.6 Node agent accepts the confirmed strategy package, refuses an unknown one and keeps the plain generation OK');
+
+    // A generation without a confirmed strategy writes no generation
+    // context: the context belongs to the strategy generation alone.
+    const contextRows = await db.query('SELECT COUNT(*)::int AS count FROM creator_generation_contexts');
+    if (contextRows.rows[0].count !== 0) throw new Error(`A generation without a strategy package must write no generation context (${contextRows.rows[0].count} rows)`);
+    const confirmationRows = await db.query('SELECT COUNT(*)::int AS count FROM creator_strategy_confirmations');
+    if (confirmationRows.rows[0].count !== 0) throw new Error(`A generation without a strategy package must confirm nothing (${confirmationRows.rows[0].count} rows)`);
+    console.log('T10.6.6 the plain generation writes no generation context and confirms nothing OK');
   }
   process.exitCode = code ?? 1;
 } finally {

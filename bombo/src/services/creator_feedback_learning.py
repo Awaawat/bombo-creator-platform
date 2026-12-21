@@ -3020,7 +3020,8 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
                            hard_constraints: list | None = None,
                            objective_mapping=None,
                            publication_limit: int = 20,
-                           edit_pair_limit: int = 10) -> dict:
+                           edit_pair_limit: int = 10,
+                           retrieval_limit: int = MAX_RETRIEVAL_LIMIT) -> dict:
     """Build the read-only strategy package of one generation decision.
 
     The package is the fixed field set of STRATEGY_PACKAGE_FIELDS: the
@@ -3049,7 +3050,8 @@ def build_strategy_package(db, *, user_id: int, account_id: int, reference_time,
         target_text=target_text, objective=objective,
         experiment_hypothesis=experiment_hypothesis,
         hard_constraints=hard_constraints, objective_mapping=objective_mapping,
-        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit)['package']
+        publication_limit=publication_limit, edit_pair_limit=edit_pair_limit,
+        retrieval_limit=retrieval_limit)['package']
 
 
 # T10.6.2 append-only generation context persistence
@@ -3191,6 +3193,34 @@ def append_generation_context(db, *, user_id: int, account_id: int,
                 raise ValueError(f'{name} must be a non-empty string or None')
             if len(value) > 256:
                 raise ValueError(f'{name} must be a bounded identifier')
+    return _insert_generation_context_row(
+        db, user_id=user_id, account_id=account_id,
+        draft_session_id=draft_session_id,
+        policy_snapshot_id=policy_snapshot_id,
+        selected_case_ids=selected_case_ids,
+        selected_score_ids=selected_score_ids,
+        generation_model=generation_model,
+        generation_model_version=generation_model_version,
+        prompt_template_version=prompt_template_version,
+        input_digest=input_digest,
+        decision_at=decision_at,
+        observation_watermark=observation_watermark,
+        strategy_package_schema_version=strategy_package_schema_version)
+
+
+def _insert_generation_context_row(db, *, user_id, account_id, draft_session_id,
+                                   policy_snapshot_id, selected_case_ids,
+                                   selected_score_ids, generation_model,
+                                   generation_model_version, prompt_template_version,
+                                   input_digest, decision_at, observation_watermark,
+                                   strategy_package_schema_version) -> dict:
+    """Write one generation context row; the caller owns the transaction.
+
+    The write is the one append path of the table: it has no update and no
+    delete statement, so a recorded context can only be appended to. The
+    values are already validated by the caller of this helper.
+    """
+    _generation_context_owner(db, user_id=user_id, account_id=account_id)
     row = db.execute(text("""
         INSERT INTO creator_generation_contexts(
             user_id, account_id, draft_session_id, policy_snapshot_id,
@@ -3776,3 +3806,216 @@ def strategy_confirmation_state(db, *, user_id: int, account_id: int,
             'code': 'strategy_confirmation_expired',
             'message': STRATEGY_CONFIRMATION_ERRORS['strategy_confirmation_expired'],
             'confirmation': None}
+
+
+# T10.6.6 the confirmed strategy of one generation
+
+# The version label of the input digest of a generation. The digest is a
+# replay key of one generation input, never a copy of the input text.
+GENERATION_INPUT_DIGEST_VERSION = 'generation-input-digest-1'
+
+# The longest case reference the generation context accepts. The reference is
+# the composite case id of the strategy package ("publication:7"), so it stays
+# a short pointer and never a copy of a case body.
+GENERATION_CONTEXT_CASE_REFERENCE_MAX = 128
+
+
+def resolve_confirmed_strategy(db, *, user_id: int, account_id: int, fingerprint: str,
+                               role_policy: dict, draft_session_id: int | None = None,
+                               objective_mapping: dict | None = None,
+                               positive_min: int = 1, positive_max: int = 3,
+                               contrast_min: int = 1, contrast_max: int = 2,
+                               edit_pair_min: int = 1, edit_pair_max: int = 2,
+                               max_chars: int = MAX_CASE_CONTEXT_CHARS,
+                               publication_limit: int = 20, edit_pair_limit: int = 10,
+                               retrieval_limit: int = MAX_RETRIEVAL_LIMIT,
+                               target_text: str | None = None,
+                               objective: str | None = None,
+                               experiment_hypothesis: str | None = None,
+                               hard_constraints: list | None = None,
+                               reference_time=None) -> dict:
+    """Rebuild the strategy package of a generation and open the gate.
+
+    This is the generation side of the confirmation of T10.6.4. The caller
+    sends the very inputs of the package it confirmed and the fingerprint of
+    that package; the service recomputes the fingerprint from those inputs,
+    refuses a fingerprint that does not describe them, rebuilds the package
+    with the same inputs and finally opens the confirmation gate.
+
+    The order matters: the gate is opened before the caller may call the
+    Node agent, so an unconfirmed, a tampered and a foreign strategy never
+    reaches a model.
+
+    Returns a dict with:
+    - package: the rebuilt strategy package (the fixed field set).
+    - fingerprint: the recomputed fingerprint of the inputs.
+    - confirmation: the confirmation row that opened the gate.
+
+    Raises StrategyConfirmationError with a fixed code and a fixed message
+    for a tampered fingerprint, an unconfirmed, a stale and an expired
+    confirmation; a ValueError for an unusable role policy.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise StrategyConfirmationError('strategy_not_confirmed')
+    # The role policy has to be an executable one: a confirmation of a
+    # policy the service would refuse later is not a confirmation.
+    _role_policy_values(role_policy)
+    expected = strategy_package_fingerprint(
+        role_policy=role_policy, objective_mapping=objective_mapping,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, publication_limit=publication_limit,
+        edit_pair_limit=edit_pair_limit, retrieval_limit=retrieval_limit,
+        target_text=target_text, objective=objective,
+        experiment_hypothesis=experiment_hypothesis,
+        hard_constraints=hard_constraints, reference_time=reference_time)
+    if fingerprint.strip() != expected:
+        # The fingerprint does not describe the parameters of this request:
+        # the client either tampered with the digest or with a parameter.
+        raise StrategyConfirmationError('strategy_fingerprint_mismatch')
+    package = build_strategy_package(
+        db, user_id=user_id, account_id=account_id, reference_time=reference_time,
+        role_policy=role_policy,
+        positive_min=positive_min, positive_max=positive_max,
+        contrast_min=contrast_min, contrast_max=contrast_max,
+        edit_pair_min=edit_pair_min, edit_pair_max=edit_pair_max,
+        max_chars=max_chars, target_text=target_text, objective=objective,
+        experiment_hypothesis=experiment_hypothesis, hard_constraints=hard_constraints,
+        objective_mapping=objective_mapping, publication_limit=publication_limit,
+        edit_pair_limit=edit_pair_limit, retrieval_limit=retrieval_limit)
+    confirmation = require_confirmed_strategy(
+        db, user_id=user_id, account_id=account_id, fingerprint=expected,
+        policy_snapshot_id=package['policy_snapshot_id'],
+        draft_session_id=draft_session_id)
+    return {'package': package, 'fingerprint': expected, 'confirmation': confirmation}
+
+
+def generation_input_digest(*, fingerprint: str | None = None,
+                             draft_session_id: int | None = None,
+                             turn_id: int | None = None,
+                             idea: str | None = None,
+                             user_text: str | None = None) -> str:
+    """The bounded digest of the input of one generation.
+
+    The digest is a replay and de-duplication key, never a copy of the
+    input: the idea and the user text are hashed, never stored. A missing
+    value stays missing inside the hashed payload, so a generation without a
+    strategy and a generation with one never share a digest.
+    """
+    payload = {
+        'version': GENERATION_INPUT_DIGEST_VERSION,
+        'fingerprint': fingerprint,
+        'draft_session_id': draft_session_id,
+        'turn_id': turn_id,
+        'idea': idea,
+        'user_text': user_text,
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                           separators=(',', ':'))
+    return 'sha256:' + hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _generation_context_case_references(package: dict) -> list[str]:
+    """The case references of one strategy package, in a deterministic order.
+
+    The references are the composite case ids of the package ("publication:7",
+    "user_edit:5:42"): they are the pointers the retrieval, the ranking and
+    the de-duplication of the service use, so a context can be replayed
+    against the very same cases. The order is the order of the package
+    (positive, contrast, edit) and a repeated reference is written once.
+    """
+    references: list[str] = []
+    for role in ('positive_cases', 'contrast_cases', 'edit_cases'):
+        cases = package.get(role)
+        if not isinstance(cases, list):
+            continue
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            reference = case.get('case_id')
+            if not isinstance(reference, str) or not reference.strip():
+                continue
+            if len(reference) > GENERATION_CONTEXT_CASE_REFERENCE_MAX:
+                raise ValueError('case reference must be a bounded pointer')
+            if reference not in references:
+                references.append(reference)
+    return references
+
+
+def _generation_context_moment(name: str, value):
+    """One timestamp of the strategy package of a generation context.
+
+    The package carries the decision moment and the observation watermark as
+    ISO strings of one read. A missing moment raises instead of being filled
+    with the current time: a context that claims a decision moment it never
+    had would poison every replay.
+    """
+    if value is None:
+        raise ValueError(f'{name} is required')
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{name} is required')
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f'{name} must be an ISO timestamp') from None
+    if getattr(moment, 'tzinfo', None) is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def append_strategy_generation_context(db, *, user_id: int, account_id: int,
+                                       package: dict, input_digest: str,
+                                       draft_session_id: int | None = None,
+                                       generation_model: str | None = None,
+                                       generation_model_version: str | None = None,
+                                       prompt_template_version: str | None = None) -> dict:
+    """Append the generation context of one confirmed strategy generation.
+
+    The row is the snapshot of one generation decision: the strategy package
+    that was confirmed, the cases it referenced, the digest of the input and
+    the two moments of the read that produced it. It is append-only like
+    every other row of creator_generation_contexts: a later observation
+    revision, a later policy snapshot or a later confirmation never rewrites
+    it.
+
+    The selected case IDs are the composite case references of the package
+    ("publication:7"), because that is how the retrieval, the ranking and the
+    de-duplication of the service name a case; the score IDs stay an empty
+    list, because the fixed schema of the strategy package carries no score
+    ID and an invented one would be a lie. The model and prompt template
+    identifiers stay None when the caller cannot name the ones it used.
+
+    The caller owns the transaction: the row is written in the transaction of
+    the caller, so a failed generation writes nothing.
+    """
+    if user_id is None or account_id is None:
+        raise ValueError('user_id and account_id are required')
+    if not isinstance(package, dict):
+        raise ValueError('package must be a strategy package')
+    if set(package) != set(STRATEGY_PACKAGE_FIELDS):
+        raise ValueError('package must carry exactly the strategy package fields')
+    if package.get('schema_version') != STRATEGY_PACKAGE_SCHEMA_VERSION:
+        raise ValueError('package must carry the strategy package schema version')
+    selected_case_ids = _generation_context_case_references(package)
+    selected_score_ids: list[int] = []
+    decision_at = _generation_context_moment('decision_at', package.get('decision_at'))
+    observation_watermark = _generation_context_moment(
+        'observation_watermark', package.get('observation_watermark'))
+    return _insert_generation_context_row(
+        db, user_id=user_id, account_id=account_id,
+        draft_session_id=draft_session_id,
+        policy_snapshot_id=package.get('policy_snapshot_id'),
+        selected_case_ids=selected_case_ids,
+        selected_score_ids=selected_score_ids,
+        generation_model=generation_model,
+        generation_model_version=generation_model_version,
+        prompt_template_version=prompt_template_version,
+        input_digest=input_digest,
+        decision_at=decision_at,
+        observation_watermark=observation_watermark,
+        strategy_package_schema_version=package['schema_version'])
